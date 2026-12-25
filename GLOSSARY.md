@@ -8,6 +8,10 @@ Stateless proxy for Garmin watch faces: given a watch's coordinates and settings
 The identifier a watch reports for one app on one device, stable across reinstalls. It tells watches apart but does not prove who is calling. Some watches cannot supply one and report a shared placeholder instead.
 _Avoid_: API key, credential, user ID
 
+**App Name**:
+The short identifier of the watch face app making a request (e.g. `twf`), used to tell watch face apps apart in **Watch Usage Events**. Absent on older watch faces that do not report one.
+_Avoid_: Client name, product ID, app ID
+
 ## Location
 
 **Location**:
@@ -43,7 +47,7 @@ _Avoid_: Min temp, temp_min
 ## Telemetry
 
 **Watch Usage Event**:
-A single record of a watchface request and its outcome: **Device ID**, device model, software versions, coordinates, resolved **Location**, and weather or exchange values returned. Used for product analytics.
+A single record of a watchface request and its outcome: **App Name**, **Device ID**, device model, software versions, coordinates, resolved **Location**, and weather or exchange values returned. Used for product analytics.
 _Avoid_: Telemetry (ambiguous on its own), audit log, metric
 
 **Service Telemetry**:
