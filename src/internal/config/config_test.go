@@ -1,0 +1,164 @@
+package config
+
+import (
+	"log/slog"
+	"strings"
+	"testing"
+)
+
+func envGetter(m map[string]string) func(string) string {
+	return func(k string) string { return m[k] }
+}
+
+func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
+	cfg, err := LoadFrom(envGetter(map[string]string{
+		"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Env != "local" {
+		t.Errorf("Env = %q, want local", cfg.Env)
+	}
+	if cfg.ListenAddr != ":8080" {
+		t.Errorf("ListenAddr = %q, want :8080", cfg.ListenAddr)
+	}
+	if cfg.LogLevel != "info" || cfg.SlogLevel() != slog.LevelInfo {
+		t.Errorf("LogLevel = %q, want info", cfg.LogLevel)
+	}
+	if cfg.RefInterval != 15 {
+		t.Errorf("RefInterval = %d, want 15", cfg.RefInterval)
+	}
+	if cfg.OTLPEnabled() {
+		t.Errorf("OTLPEnabled = true, want false")
+	}
+
+	// "none" is also allowed in staging.
+	cfg, err = LoadFrom(envGetter(map[string]string{
+		"ENV":                         "staging",
+		"LOG_LEVEL":                   "debug",
+		"REF_INTERVAL":                "30",
+		"POD_NAME":                    "wf-proxy-0",
+		"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+	}))
+	if err != nil {
+		t.Fatalf("staging none unexpected error: %v", err)
+	}
+	if cfg.RefInterval != 30 || cfg.PodName != "wf-proxy-0" || cfg.SlogLevel() != slog.LevelDebug {
+		t.Errorf("unexpected staging config: %+v", cfg)
+	}
+}
+
+func TestLoadFromValidProd(t *testing.T) {
+	cfg, err := LoadFrom(envGetter(map[string]string{
+		"ENV":                         "prod",
+		"LISTEN_ADDR":                 ":9090",
+		"LOG_LEVEL":                   "warn",
+		"REF_INTERVAL":                "10",
+		"OTEL_EXPORTER_OTLP_ENDPOINT": "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp",
+		"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.OTLPEnabled() {
+		t.Errorf("OTLPEnabled = false, want true")
+	}
+	if cfg.SlogLevel() != slog.LevelWarn {
+		t.Errorf("SlogLevel = %v, want warn", cfg.SlogLevel())
+	}
+}
+
+func TestLoadFromValidationErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{
+			name: "missing OTLP endpoint",
+			env:  map[string]string{},
+			want: "OTEL_EXPORTER_OTLP_ENDPOINT",
+		},
+		{
+			name: "blank OTLP endpoint",
+			env:  map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "   "},
+			want: "OTEL_EXPORTER_OTLP_ENDPOINT",
+		},
+		{
+			name: "none rejected in prod",
+			env: map[string]string{
+				"ENV":                         "prod",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
+			want: "ENV=prod",
+		},
+		{
+			name: "invalid OTLP endpoint URL",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "not-a-url",
+				"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
+			},
+			want: "valid http(s) URL",
+		},
+		{
+			name: "missing OTLP headers when enabled",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "https://example.com/otlp",
+			},
+			want: "OTEL_EXPORTER_OTLP_HEADERS",
+		},
+		{
+			name: "invalid ENV",
+			env: map[string]string{
+				"ENV":                         "dev",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
+			want: "ENV",
+		},
+		{
+			name: "invalid LOG_LEVEL",
+			env: map[string]string{
+				"LOG_LEVEL":                   "error",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
+			want: "LOG_LEVEL",
+		},
+		{
+			name: "zero REF_INTERVAL",
+			env: map[string]string{
+				"REF_INTERVAL":                "0",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
+			want: "REF_INTERVAL",
+		},
+		{
+			name: "negative REF_INTERVAL",
+			env: map[string]string{
+				"REF_INTERVAL":                "-5",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
+			want: "REF_INTERVAL",
+		},
+		{
+			name: "non-integer REF_INTERVAL",
+			env: map[string]string{
+				"REF_INTERVAL":                "15m",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
+			want: "REF_INTERVAL",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadFrom(envGetter(tc.env))
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not contain %q", err.Error(), tc.want)
+			}
+		})
+	}
+}

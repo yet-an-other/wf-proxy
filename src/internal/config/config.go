@@ -1,0 +1,107 @@
+package config
+
+import (
+	"fmt"
+	"log/slog"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+)
+
+const NoneSentinel = "none"
+
+// Config holds base runtime and telemetry configuration validated at startup.
+type Config struct {
+	Env          string
+	ListenAddr   string
+	LogLevel     string
+	RefInterval  int
+	PodName      string
+	OTELEndpoint string
+	OTELHeaders  string
+}
+
+// Load reads and validates configuration from process environment variables.
+func Load() (Config, error) {
+	return LoadFrom(os.Getenv)
+}
+
+// LoadFrom reads and validates configuration using getenv.
+func LoadFrom(getenv func(string) string) (Config, error) {
+	cfg := Config{
+		Env:          defaultIfEmpty(getenv("ENV"), "local"),
+		ListenAddr:   defaultIfEmpty(getenv("LISTEN_ADDR"), ":8080"),
+		LogLevel:     defaultIfEmpty(getenv("LOG_LEVEL"), "info"),
+		PodName:      strings.TrimSpace(getenv("POD_NAME")),
+		OTELEndpoint: strings.TrimSpace(getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
+		OTELHeaders:  strings.TrimSpace(getenv("OTEL_EXPORTER_OTLP_HEADERS")),
+	}
+
+	switch cfg.Env {
+	case "prod", "staging", "local":
+	default:
+		return Config{}, fmt.Errorf("ENV must be prod, staging, or local (got %q)", cfg.Env)
+	}
+
+	if strings.TrimSpace(cfg.ListenAddr) == "" {
+		return Config{}, fmt.Errorf("LISTEN_ADDR must be non-empty")
+	}
+
+	switch cfg.LogLevel {
+	case "debug", "info", "warn":
+	default:
+		return Config{}, fmt.Errorf("LOG_LEVEL must be debug, info, or warn (got %q)", cfg.LogLevel)
+	}
+
+	refRaw := defaultIfEmpty(getenv("REF_INTERVAL"), "15")
+	ref, err := strconv.Atoi(refRaw)
+	if err != nil || ref <= 0 {
+		return Config{}, fmt.Errorf("REF_INTERVAL must be a positive integer (got %q)", refRaw)
+	}
+	cfg.RefInterval = ref
+
+	if cfg.OTELEndpoint == "" {
+		return Config{}, fmt.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT is required (set to %q to disable outside prod)", NoneSentinel)
+	}
+	if cfg.OTELEndpoint == NoneSentinel {
+		if cfg.Env == "prod" {
+			return Config{}, fmt.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT=%q is not allowed when ENV=prod", NoneSentinel)
+		}
+		return cfg, nil
+	}
+	u, err := url.Parse(cfg.OTELEndpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return Config{}, fmt.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT must be a valid http(s) URL (got %q)", cfg.OTELEndpoint)
+	}
+	if cfg.OTELHeaders == "" {
+		return Config{}, fmt.Errorf("OTEL_EXPORTER_OTLP_HEADERS is required when OTEL_EXPORTER_OTLP_ENDPOINT is enabled")
+	}
+
+	return cfg, nil
+}
+
+// OTLPEnabled reports whether OTLP metrics and logs push is enabled.
+func (c Config) OTLPEnabled() bool {
+	return c.OTELEndpoint != NoneSentinel
+}
+
+// SlogLevel returns the slog.Level for c.LogLevel.
+func (c Config) SlogLevel() slog.Level {
+	switch c.LogLevel {
+	case "debug":
+		return slog.LevelDebug
+	case "warn":
+		return slog.LevelWarn
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func defaultIfEmpty(val, fallback string) string {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return fallback
+	}
+	return val
+}

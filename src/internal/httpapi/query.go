@@ -29,12 +29,14 @@ type watchQuery struct {
 	exchangeErr    string
 }
 
+const errMissingDID = "Query parameter 'did' is required"
+
 func parseWatchQuery(rawQuery string) (watchQuery, string) {
 	params := parseQueryFirstLower(rawQuery)
 
 	did := params["did"]
 	if strings.TrimSpace(did) == "" {
-		return watchQuery{}, "Query parameter 'did' is required"
+		return watchQuery{}, errMissingDID
 	}
 
 	q := watchQuery{

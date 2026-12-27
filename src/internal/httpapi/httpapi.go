@@ -8,9 +8,12 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/yet-an-other/wf-proxy/internal/telemetry"
 )
 
 const (
@@ -83,15 +86,20 @@ type readyResponse struct {
 
 // Config configures a Handler. Zero values pick local defaults.
 type Config struct {
-	Version string
-	Logger  *slog.Logger
+	Version     string
+	ProcessID   string
+	RefInterval int
+	Logger      *slog.Logger
+	Telemetry   *telemetry.Telemetry
 }
 
 // Handler serves watchface and health endpoints with panic recovery and structured logs.
 type Handler struct {
 	version      string
 	processID    string
+	refInterval  int
 	logger       *slog.Logger
+	telemetry    *telemetry.Telemetry
 	ready        atomic.Bool
 	seq          atomic.Uint64
 	handleYAFace func(w http.ResponseWriter, r *http.Request, requestID string)
@@ -103,22 +111,33 @@ func New(cfg Config) *Handler {
 	if version == "" {
 		version = defaultVersion
 	}
+	processID := cfg.ProcessID
+	if processID == "" {
+		processID = NewProcessID()
+	}
+	refInterval := cfg.RefInterval
+	if refInterval <= 0 {
+		refInterval = defaultRefInterval
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	h := &Handler{
-		version:   version,
-		processID: newProcessID(),
-		logger:    logger,
+		version:     version,
+		processID:   processID,
+		refInterval: refInterval,
+		logger:      logger,
+		telemetry:   cfg.Telemetry,
 	}
 	h.ready.Store(true)
 	h.handleYAFace = h.serveYAFaceStub
 	return h
 }
 
-func newProcessID() string {
+// NewProcessID returns a random 8-character lowercase hex process identifier.
+func NewProcessID() string {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		panic(fmt.Sprintf("crypto/rand failed: %v", err))
@@ -145,37 +164,54 @@ func (h *Handler) NextRequestID() string {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if isYAFacePath(path) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		h.serveWithRecovery(w, r, "/watch-api/v2/YAFace", h.handleYAFace)
+		h.serveInstrumented(w, r, "/watch-api/v2/YAFace", func(rw http.ResponseWriter, req *http.Request) {
+			if req.Method != http.MethodGet {
+				rw.Header().Set("Allow", http.MethodGet)
+				rw.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			h.serveWithRecovery(rw, req, "/watch-api/v2/YAFace", h.handleYAFace)
+		})
 		return
 	}
 
-	if r.Method != http.MethodGet {
-		http.NotFound(w, r)
-		return
-	}
-	switch path {
-	case "/watch-api/health":
-		if h.ready.Load() {
-			writePlain(w, http.StatusOK, "ok")
-		} else {
-			writePlain(w, http.StatusServiceUnavailable, "unhealthy")
+	// Exclude internal kubelet probes from HTTP request/duration metrics.
+	if r.Method == http.MethodGet && (path == "/health/live" || path == "/health/ready") {
+		if path == "/health/live" {
+			writePlain(w, http.StatusOK, "Healthy")
+			return
 		}
-	case "/health/live":
-		writePlain(w, http.StatusOK, "Healthy")
-	case "/health/ready":
 		if h.ready.Load() {
 			h.writeJSON(w, http.StatusOK, readyResponse{Status: "Healthy", ServerVersion: h.version})
 		} else {
 			h.writeJSON(w, http.StatusServiceUnavailable, readyResponse{Status: "Unhealthy", ServerVersion: h.version})
 		}
-	default:
-		http.NotFound(w, r)
+		return
 	}
+
+	if r.Method == http.MethodGet && path == "/watch-api/health" {
+		h.serveInstrumented(w, r, "/watch-api/health", func(rw http.ResponseWriter, _ *http.Request) {
+			if h.ready.Load() {
+				writePlain(rw, http.StatusOK, "ok")
+			} else {
+				writePlain(rw, http.StatusServiceUnavailable, "unhealthy")
+			}
+		})
+		return
+	}
+
+	h.serveInstrumented(w, r, "other", http.NotFound)
+}
+
+func (h *Handler) serveInstrumented(w http.ResponseWriter, r *http.Request, route string, fn http.HandlerFunc) {
+	start := time.Now()
+	h.telemetry.IncHTTPInflight(r.Context(), 1)
+	rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
+	defer func() {
+		h.telemetry.IncHTTPInflight(r.Context(), -1)
+		h.telemetry.RecordHTTPRequest(r.Context(), route, strconv.Itoa(rec.code), time.Since(start))
+	}()
+	fn(rec, r)
 }
 
 func (h *Handler) serveWithRecovery(
@@ -247,6 +283,9 @@ func (h *Handler) serveWithRecovery(
 func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, requestID string) {
 	q, errDesc := parseWatchQuery(r.URL.RawQuery)
 	if errDesc != "" {
+		if errDesc == errMissingDID {
+			h.telemetry.RecordRateLimitRejected(r.Context(), "missing_device_id")
+		}
 		msg := http.StatusText(http.StatusBadRequest)
 		h.writeJSON(w, http.StatusBadRequest, ErrorResponse{
 			StatusCode:    http.StatusBadRequest,
@@ -293,7 +332,7 @@ func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, reques
 	resp := WatchResponse{
 		RequestID:     requestID,
 		ServerVersion: h.version,
-		RefInterval:   defaultRefInterval,
+		RefInterval:   h.refInterval,
 		Location:      LocationSection{Status: locStatus},
 		Weather:       WeatherSection{Status: weatherStatus},
 		Exchange:      ExchangeSection{Status: exchangeStatus},
