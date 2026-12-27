@@ -244,7 +244,20 @@ func (h *Handler) serveWithRecovery(
 	fn(rec, r, requestID)
 }
 
-func (h *Handler) serveYAFaceStub(w http.ResponseWriter, _ *http.Request, requestID string) {
+func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, requestID string) {
+	q, errDesc := parseWatchQuery(r.URL.RawQuery)
+	if errDesc != "" {
+		msg := http.StatusText(http.StatusBadRequest)
+		h.writeJSON(w, http.StatusBadRequest, ErrorResponse{
+			StatusCode:    http.StatusBadRequest,
+			StatusMessage: &msg,
+			Description:   &errDesc,
+			TraceID:       &requestID,
+			ServerVersion: h.version,
+		})
+		return
+	}
+
 	notImplemented := "Not Implemented"
 	stubStatus := RequestStatus{
 		StatusCode:       -1,
@@ -252,13 +265,38 @@ func (h *Handler) serveYAFaceStub(w http.ResponseWriter, _ *http.Request, reques
 		ErrorCode:        http.StatusNotImplemented,
 	}
 
+	var locStatus, weatherStatus, exchangeStatus RequestStatus
+	if q.hasCoords {
+		locStatus = stubStatus
+		if q.weatherErr != "" {
+			desc := q.weatherErr
+			weatherStatus = RequestStatus{
+				StatusCode:       -1,
+				ErrorDescription: &desc,
+				ErrorCode:        http.StatusBadRequest,
+			}
+		} else if q.weatherProvider != "" {
+			weatherStatus = stubStatus
+		}
+	}
+	if q.exchangeErr != "" {
+		desc := q.exchangeErr
+		exchangeStatus = RequestStatus{
+			StatusCode:       -1,
+			ErrorDescription: &desc,
+			ErrorCode:        http.StatusBadRequest,
+		}
+	} else if q.hasExchange {
+		exchangeStatus = stubStatus
+	}
+
 	resp := WatchResponse{
 		RequestID:     requestID,
 		ServerVersion: h.version,
 		RefInterval:   defaultRefInterval,
-		Location:      LocationSection{Status: stubStatus},
-		Weather:       WeatherSection{Status: stubStatus},
-		Exchange:      ExchangeSection{Status: stubStatus},
+		Location:      LocationSection{Status: locStatus},
+		Weather:       WeatherSection{Status: weatherStatus},
+		Exchange:      ExchangeSection{Status: exchangeStatus},
 	}
 	h.writeJSON(w, http.StatusOK, resp)
 }

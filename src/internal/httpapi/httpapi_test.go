@@ -77,7 +77,7 @@ func TestYAFaceStubAliases(t *testing.T) {
 	var prevID string
 	for _, p := range paths {
 		t.Run(p, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, p, nil)
+			req := httptest.NewRequest(http.MethodGet, p+"?did=test-device&lat=52.52&lon=13.405&wp=OpenWeather&bc=USD&tc=EUR", nil)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 
