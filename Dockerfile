@@ -5,9 +5,9 @@ ARG TARGETARCH
 ARG VERSION=dev
 
 WORKDIR /src
-COPY go.mod ./
-COPY cmd ./cmd
-COPY internal ./internal
+COPY src/go.mod ./
+COPY src/cmd ./cmd
+COPY src/internal ./internal
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/wf-proxy ./cmd/wf-proxy

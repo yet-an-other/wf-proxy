@@ -474,9 +474,9 @@ Single consolidated dashboard with `$env` variable (`"prod"` | `"staging"`, defa
 
 ### 6.1 Repository and package layout (`github.com/yet-an-other/wf-proxy`)
 
-Top-level directories: `cmd/wf-proxy/`, `internal/`, `deploy/` (`base/`, `overlays/staging/`, `overlays/prod/`, `deploy.sh`), `observability/` (Grafana JSON + `sync.sh` + `observability.sops.env.example`), `analytics/` (`compact.sh`, `report.sh`, `sql/01..10_*.sql`), `docs/` (`spec.md`, `runbook.md`, `adr/`, `agents/`), `GLOSSARY.md`, `.env.local.example`, `Dockerfile`, `.github/workflows/`.
+Top-level directories: `src/` (Go module root: `go.mod`, `cmd/wf-proxy/`, `internal/`), `deploy/` (`base/`, `overlays/staging/`, `overlays/prod/`, `deploy.sh`), `observability/` (Grafana JSON + `sync.sh` + `observability.sops.env.example`), `analytics/` (`compact.sh`, `report.sh`, `sql/01..10_*.sql`), `docs/` (`spec.md`, `runbook.md`, `adr/`, `agents/`), `GLOSSARY.md`, `.env.local.example`, `Dockerfile`, `.github/workflows/`.
 
-Flat domain-aligned `internal/` deep modules behind narrow 1-method or 2-method interfaces (no hexagonal ports/adapters layers):
+Inside `src/`, flat domain-aligned `internal/` deep modules behind narrow 1-method or 2-method interfaces (no hexagonal ports/adapters layers):
 - `cmd/wf-proxy`: composition root, `-ldflags "-X main.version=..."`, embedded `_ "time/tzdata"`, `SIGTERM`/`SIGINT` drain orchestration.
 - `internal/config`: env loading, defaults, fail-fast validation, `"none"` sentinel handling, WeatherKit JWT payload decode and `exp` check.
 - `internal/httpapi`: stdlib `net/http` case-insensitive dispatcher, query parsing/validation, rate-limit check, 3-way parallel fan-out, explicit-null DTOs, panic recovery (`500` `ErrorResponse` + `500` **Watch Usage Event** after validation and rate limiting), HTTP **Service Telemetry** middleware.

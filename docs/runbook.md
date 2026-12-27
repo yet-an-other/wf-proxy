@@ -44,7 +44,7 @@ Run every destructive and end-to-end check on internal staging before touching p
    - Confirm zero `"none"` warnings for prod-required subsystems.
 3. **Side-by-side live parity suite**:
    ```sh
-   go test -tags=parity -v ./internal/... \
+   go -C src test -tags=parity -v ./internal/... \
      -old https://ivan-b.com \
      -new https://watch.bdgn.me
    ```
@@ -78,7 +78,7 @@ Run every destructive and end-to-end check on internal staging before touching p
      Expect `200 ok` with a valid Let's Encrypt certificate for `ivan-b.com`.
    - Non-destructive read-only parity pass (never run the destructive IP rate-limit burst on prod):
      ```sh
-     go test -tags=parity -v ./internal/... \
+     go -C src test -tags=parity -v ./internal/... \
        -old https://ivan-b.com \
        -new https://ivan-b.com \
        -new-ip <new-vm-ip>
