@@ -20,13 +20,16 @@ type watchQuery struct {
 	lat       float64
 	lon       float64
 
-	weatherProvider string
-	weatherErr      string
+	weatherProviderRequested string
+	weatherProvider          string
+	weatherErr               string
 
-	hasExchange    bool
-	baseCurrency   string
-	targetCurrency string
-	exchangeErr    string
+	hasExchange       bool
+	baseCurrency      string
+	targetCurrency    string
+	baseCurrencyRaw   string
+	targetCurrencyRaw string
+	exchangeErr       string
 }
 
 const errMissingDID = "Query parameter 'did' is required"
@@ -40,12 +43,15 @@ func parseWatchQuery(rawQuery string) (watchQuery, string) {
 	}
 
 	q := watchQuery{
-		deviceID:         did,
-		appName:          strings.TrimSpace(params["an"]),
-		deviceName:       strings.TrimSpace(params["dn"]),
-		faceVersion:      strings.TrimSpace(params["av"]),
-		frameworkVersion: strings.TrimSpace(params["fw"]),
-		ciqVersion:       strings.TrimSpace(params["ciqv"]),
+		deviceID:                 did,
+		appName:                  strings.TrimSpace(params["an"]),
+		deviceName:               strings.TrimSpace(params["dn"]),
+		faceVersion:              strings.TrimSpace(params["av"]),
+		frameworkVersion:         strings.TrimSpace(params["fw"]),
+		ciqVersion:               strings.TrimSpace(params["ciqv"]),
+		weatherProviderRequested: strings.TrimSpace(params["wp"]),
+		baseCurrencyRaw:          strings.TrimSpace(params["bc"]),
+		targetCurrencyRaw:        strings.TrimSpace(params["tc"]),
 	}
 
 	latRaw := params["lat"]

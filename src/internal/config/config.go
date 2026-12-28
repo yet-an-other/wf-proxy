@@ -11,15 +11,20 @@ import (
 
 const NoneSentinel = "none"
 
-// Config holds base runtime and telemetry configuration validated at startup.
+// Config holds base runtime, telemetry, and S3 event sink configuration validated at startup.
 type Config struct {
-	Env          string
-	ListenAddr   string
-	LogLevel     string
-	RefInterval  int
-	PodName      string
-	OTELEndpoint string
-	OTELHeaders  string
+	Env                string
+	ListenAddr         string
+	LogLevel           string
+	RefInterval        int
+	PodName            string
+	S3Bucket           string
+	AWSRegion          string
+	AWSAccessKeyID     string
+	AWSSecretAccessKey string
+	S3Endpoint         string
+	OTELEndpoint       string
+	OTELHeaders        string
 }
 
 // Load reads and validates configuration from process environment variables.
@@ -30,12 +35,17 @@ func Load() (Config, error) {
 // LoadFrom reads and validates configuration using getenv.
 func LoadFrom(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		Env:          defaultIfEmpty(getenv("ENV"), "local"),
-		ListenAddr:   defaultIfEmpty(getenv("LISTEN_ADDR"), ":8080"),
-		LogLevel:     defaultIfEmpty(getenv("LOG_LEVEL"), "info"),
-		PodName:      strings.TrimSpace(getenv("POD_NAME")),
-		OTELEndpoint: strings.TrimSpace(getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
-		OTELHeaders:  strings.TrimSpace(getenv("OTEL_EXPORTER_OTLP_HEADERS")),
+		Env:                defaultIfEmpty(getenv("ENV"), "local"),
+		ListenAddr:         defaultIfEmpty(getenv("LISTEN_ADDR"), ":8080"),
+		LogLevel:           defaultIfEmpty(getenv("LOG_LEVEL"), "info"),
+		PodName:            strings.TrimSpace(getenv("POD_NAME")),
+		S3Bucket:           strings.TrimSpace(getenv("S3_BUCKET")),
+		AWSRegion:          defaultIfEmpty(getenv("AWS_REGION"), "eu-central-1"),
+		AWSAccessKeyID:     strings.TrimSpace(getenv("AWS_ACCESS_KEY_ID")),
+		AWSSecretAccessKey: strings.TrimSpace(getenv("AWS_SECRET_ACCESS_KEY")),
+		S3Endpoint:         strings.TrimSpace(getenv("S3_ENDPOINT")),
+		OTELEndpoint:       strings.TrimSpace(getenv("OTEL_EXPORTER_OTLP_ENDPOINT")),
+		OTELHeaders:        strings.TrimSpace(getenv("OTEL_EXPORTER_OTLP_HEADERS")),
 	}
 
 	switch cfg.Env {
@@ -61,6 +71,31 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 	}
 	cfg.RefInterval = ref
 
+	if cfg.S3Bucket == "" {
+		return Config{}, fmt.Errorf("S3_BUCKET is required (set to %q to disable outside prod)", NoneSentinel)
+	}
+	if cfg.S3Bucket == NoneSentinel {
+		if cfg.Env == "prod" {
+			return Config{}, fmt.Errorf("S3_BUCKET=%q is not allowed when ENV=prod", NoneSentinel)
+		}
+	} else {
+		if cfg.AWSRegion == "" {
+			return Config{}, fmt.Errorf("AWS_REGION must be non-empty when S3_BUCKET is enabled")
+		}
+		if cfg.AWSAccessKeyID == "" {
+			return Config{}, fmt.Errorf("AWS_ACCESS_KEY_ID is required when S3_BUCKET is enabled")
+		}
+		if cfg.AWSSecretAccessKey == "" {
+			return Config{}, fmt.Errorf("AWS_SECRET_ACCESS_KEY is required when S3_BUCKET is enabled")
+		}
+		if cfg.S3Endpoint != "" {
+			u, err := url.Parse(cfg.S3Endpoint)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return Config{}, fmt.Errorf("S3_ENDPOINT must be a valid http(s) URL (got %q)", cfg.S3Endpoint)
+			}
+		}
+	}
+
 	if cfg.OTELEndpoint == "" {
 		return Config{}, fmt.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT is required (set to %q to disable outside prod)", NoneSentinel)
 	}
@@ -79,6 +114,11 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// S3Enabled reports whether S3 Watch Usage Event uploads are enabled.
+func (c Config) S3Enabled() bool {
+	return c.S3Bucket != NoneSentinel
 }
 
 // OTLPEnabled reports whether OTLP metrics and logs push is enabled.

@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
@@ -61,6 +62,9 @@ type Telemetry struct {
 	httpDuration      metric.Float64Histogram
 	httpInflight      metric.Int64UpDownCounter
 	rateLimitRejected metric.Int64Counter
+	s3Flushes         metric.Int64Counter
+	s3EventsDropped   metric.Int64Counter
+	s3PendingSource   atomic.Pointer[func() int64]
 }
 
 // New initializes Service Telemetry (metrics and operational logs only, no traces).
@@ -174,6 +178,16 @@ func (t *Telemetry) initInstruments(meter metric.Meter) error {
 	if t.rateLimitRejected, err = meter.Int64Counter("wf_proxy.rate_limit.rejected", metric.WithUnit("{request}")); err != nil {
 		return err
 	}
+	if t.s3Flushes, err = meter.Int64Counter("wf_proxy.s3.flushes", metric.WithUnit("{flush}")); err != nil {
+		return err
+	}
+	if t.s3EventsDropped, err = meter.Int64Counter("wf_proxy.s3.events_dropped", metric.WithUnit("{event}")); err != nil {
+		return err
+	}
+	s3PendingGauge, err := meter.Int64ObservableGauge("wf_proxy.s3.pending_events", metric.WithUnit("{event}"))
+	if err != nil {
+		return err
+	}
 
 	startTime := float64(time.Now().UnixNano()) / 1e9
 	startGauge, err := meter.Float64ObservableGauge("wf_proxy_process_start_time_seconds", metric.WithUnit("s"))
@@ -200,8 +214,13 @@ func (t *Telemetry) initInstruments(meter metric.Meter) error {
 		o.ObserveInt64(allocGauge, int64(ms.Alloc))
 		o.ObserveInt64(sysGauge, int64(ms.Sys))
 		o.ObserveInt64(goroutinesGauge, int64(runtime.NumGoroutine()))
+		if fn := t.s3PendingSource.Load(); fn != nil {
+			o.ObserveInt64(s3PendingGauge, (*fn)())
+		} else {
+			o.ObserveInt64(s3PendingGauge, 0)
+		}
 		return nil
-	}, startGauge, allocGauge, sysGauge, goroutinesGauge)
+	}, startGauge, allocGauge, sysGauge, goroutinesGauge, s3PendingGauge)
 	return err
 }
 
@@ -229,6 +248,34 @@ func (t *Telemetry) RecordRateLimitRejected(ctx context.Context, reason string) 
 		return
 	}
 	t.rateLimitRejected.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))
+}
+
+// RecordS3Flush increments wf_proxy.s3.flushes with status "ok" or "error".
+func (t *Telemetry) RecordS3Flush(ctx context.Context, status string) {
+	if t == nil || t.s3Flushes == nil {
+		return
+	}
+	t.s3Flushes.Add(ctx, 1, metric.WithAttributes(attribute.String("status", status)))
+}
+
+// RecordS3EventsDropped increments wf_proxy.s3.events_dropped by count for reason.
+func (t *Telemetry) RecordS3EventsDropped(ctx context.Context, reason string, count int64) {
+	if t == nil || t.s3EventsDropped == nil || count <= 0 {
+		return
+	}
+	t.s3EventsDropped.Add(ctx, count, metric.WithAttributes(attribute.String("reason", reason)))
+}
+
+// SetS3PendingEventsSource registers the callback reported by wf_proxy.s3.pending_events.
+func (t *Telemetry) SetS3PendingEventsSource(fn func() int64) {
+	if t == nil {
+		return
+	}
+	if fn == nil {
+		t.s3PendingSource.Store(nil)
+		return
+	}
+	t.s3PendingSource.Store(&fn)
 }
 
 // Shutdown flushes and shuts down OTel MeterProvider and LoggerProvider.

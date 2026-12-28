@@ -10,6 +10,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/yet-an-other/wf-proxy/internal/events"
 )
 
 var requestIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{8}$`)
@@ -301,7 +304,7 @@ func TestHealthEndpointsAndDrainFlip(t *testing.T) {
 
 func TestPanicRecovery(t *testing.T) {
 	h := newTestHandler(t)
-	h.handleYAFace = func(http.ResponseWriter, *http.Request, string) {
+	h.handleYAFace = func(http.ResponseWriter, *http.Request, string, time.Time, **events.WatchUsageEvent) {
 		panic("boom")
 	}
 

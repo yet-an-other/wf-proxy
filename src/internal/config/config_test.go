@@ -12,6 +12,7 @@ func envGetter(m map[string]string) func(string) string {
 
 func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
 	cfg, err := LoadFrom(envGetter(map[string]string{
+		"S3_BUCKET":                   "none",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 	}))
 	if err != nil {
@@ -29,6 +30,12 @@ func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
 	if cfg.RefInterval != 15 {
 		t.Errorf("RefInterval = %d, want 15", cfg.RefInterval)
 	}
+	if cfg.AWSRegion != "eu-central-1" {
+		t.Errorf("AWSRegion = %q, want eu-central-1", cfg.AWSRegion)
+	}
+	if cfg.S3Enabled() {
+		t.Errorf("S3Enabled = true, want false")
+	}
 	if cfg.OTLPEnabled() {
 		t.Errorf("OTLPEnabled = true, want false")
 	}
@@ -39,6 +46,7 @@ func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
 		"LOG_LEVEL":                   "debug",
 		"REF_INTERVAL":                "30",
 		"POD_NAME":                    "wf-proxy-0",
+		"S3_BUCKET":                   "none",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 	}))
 	if err != nil {
@@ -55,11 +63,17 @@ func TestLoadFromValidProd(t *testing.T) {
 		"LISTEN_ADDR":                 ":9090",
 		"LOG_LEVEL":                   "warn",
 		"REF_INTERVAL":                "10",
+		"S3_BUCKET":                   "ib.wf-proxy-events",
+		"AWS_ACCESS_KEY_ID":           "AKIAEXAMPLE",
+		"AWS_SECRET_ACCESS_KEY":       "SECRETEXAMPLE",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp",
 		"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
 	}))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.S3Enabled() {
+		t.Errorf("S3Enabled = false, want true")
 	}
 	if !cfg.OTLPEnabled() {
 		t.Errorf("OTLPEnabled = false, want true")
@@ -76,19 +90,66 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		want string
 	}{
 		{
+			name: "missing S3 bucket",
+			env:  map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "none"},
+			want: "S3_BUCKET",
+		},
+		{
+			name: "S3 none rejected in prod",
+			env: map[string]string{
+				"ENV":                         "prod",
+				"S3_BUCKET":                   "none",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "https://example.com/otlp",
+				"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
+			},
+			want: "S3_BUCKET",
+		},
+		{
+			name: "missing AWS_ACCESS_KEY_ID when S3 enabled",
+			env: map[string]string{
+				"S3_BUCKET":                   "ib.wf-proxy-events",
+				"AWS_SECRET_ACCESS_KEY":       "secret",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
+			want: "AWS_ACCESS_KEY_ID",
+		},
+		{
+			name: "missing AWS_SECRET_ACCESS_KEY when S3 enabled",
+			env: map[string]string{
+				"S3_BUCKET":                   "ib.wf-proxy-events",
+				"AWS_ACCESS_KEY_ID":           "key",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
+			want: "AWS_SECRET_ACCESS_KEY",
+		},
+		{
+			name: "invalid S3_ENDPOINT URL",
+			env: map[string]string{
+				"S3_BUCKET":                   "ib.wf-proxy-events",
+				"AWS_ACCESS_KEY_ID":           "key",
+				"AWS_SECRET_ACCESS_KEY":       "secret",
+				"S3_ENDPOINT":                 "not-a-url",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
+			want: "S3_ENDPOINT",
+		},
+		{
 			name: "missing OTLP endpoint",
-			env:  map[string]string{},
+			env:  map[string]string{"S3_BUCKET": "none"},
 			want: "OTEL_EXPORTER_OTLP_ENDPOINT",
 		},
 		{
 			name: "blank OTLP endpoint",
-			env:  map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "   "},
+			env:  map[string]string{"S3_BUCKET": "none", "OTEL_EXPORTER_OTLP_ENDPOINT": "   "},
 			want: "OTEL_EXPORTER_OTLP_ENDPOINT",
 		},
 		{
 			name: "none rejected in prod",
 			env: map[string]string{
 				"ENV":                         "prod",
+				"S3_BUCKET":                   "ib.wf-proxy-events",
+				"AWS_ACCESS_KEY_ID":           "key",
+				"AWS_SECRET_ACCESS_KEY":       "secret",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},
 			want: "ENV=prod",
@@ -96,6 +157,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		{
 			name: "invalid OTLP endpoint URL",
 			env: map[string]string{
+				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "not-a-url",
 				"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
 			},
@@ -104,6 +166,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		{
 			name: "missing OTLP headers when enabled",
 			env: map[string]string{
+				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "https://example.com/otlp",
 			},
 			want: "OTEL_EXPORTER_OTLP_HEADERS",
@@ -112,6 +175,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "invalid ENV",
 			env: map[string]string{
 				"ENV":                         "dev",
+				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},
 			want: "ENV",
@@ -120,6 +184,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "invalid LOG_LEVEL",
 			env: map[string]string{
 				"LOG_LEVEL":                   "error",
+				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},
 			want: "LOG_LEVEL",
@@ -128,6 +193,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "zero REF_INTERVAL",
 			env: map[string]string{
 				"REF_INTERVAL":                "0",
+				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},
 			want: "REF_INTERVAL",
@@ -136,6 +202,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "negative REF_INTERVAL",
 			env: map[string]string{
 				"REF_INTERVAL":                "-5",
+				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},
 			want: "REF_INTERVAL",
@@ -144,6 +211,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "non-integer REF_INTERVAL",
 			env: map[string]string{
 				"REF_INTERVAL":                "15m",
+				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},
 			want: "REF_INTERVAL",

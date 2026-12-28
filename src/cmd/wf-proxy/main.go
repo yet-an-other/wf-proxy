@@ -12,6 +12,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/yet-an-other/wf-proxy/internal/config"
+	"github.com/yet-an-other/wf-proxy/internal/events"
 	"github.com/yet-an-other/wf-proxy/internal/httpapi"
 	"github.com/yet-an-other/wf-proxy/internal/telemetry"
 )
@@ -49,12 +50,36 @@ func main() {
 		logger.Warn("OTLP telemetry disabled", "env_var", "OTEL_EXPORTER_OTLP_ENDPOINT", "value", config.NoneSentinel)
 	}
 
+	var putter events.ObjectPutter
+	if cfg.S3Enabled() {
+		putter = events.NewS3Putter(events.S3Config{
+			Bucket:          cfg.S3Bucket,
+			Region:          cfg.AWSRegion,
+			AccessKeyID:     cfg.AWSAccessKeyID,
+			SecretAccessKey: cfg.AWSSecretAccessKey,
+			Endpoint:        cfg.S3Endpoint,
+		})
+	} else {
+		logger.Warn("S3 event sink disabled", "env_var", "S3_BUCKET", "value", config.NoneSentinel)
+		putter = events.NewNoopPutter(logger)
+	}
+
+	sink := events.NewSink(events.SinkConfig{
+		Putter:    putter,
+		ProcessID: processID,
+		Logger:    logger,
+		Metrics:   tel,
+	})
+	tel.SetS3PendingEventsSource(sink.PendingEvents)
+	sink.Start()
+
 	handler := httpapi.New(httpapi.Config{
 		Version:     version,
 		ProcessID:   processID,
 		RefInterval: cfg.RefInterval,
 		Logger:      logger,
 		Telemetry:   tel,
+		EventSink:   sink,
 	})
 
 	srv := &http.Server{
@@ -89,6 +114,9 @@ func main() {
 	case err := <-errCh:
 		if err != nil {
 			logger.Error("http server failed", "error", err)
+			sinkCtx, sinkCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			sink.Shutdown(sinkCtx)
+			sinkCancel()
 			telCtx, telCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = tel.Shutdown(telCtx)
 			telCancel()
@@ -104,6 +132,10 @@ func main() {
 		if err != nil {
 			logger.Error("http server shutdown failed", "error", err)
 		}
+
+		sinkCtx, sinkCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		sink.Shutdown(sinkCtx)
+		sinkCancel()
 
 		telCtx, telCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if telErr := tel.Shutdown(telCtx); telErr != nil {

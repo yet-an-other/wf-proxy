@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yet-an-other/wf-proxy/internal/events"
 	"github.com/yet-an-other/wf-proxy/internal/telemetry"
 )
 
@@ -91,6 +92,7 @@ type Config struct {
 	RefInterval int
 	Logger      *slog.Logger
 	Telemetry   *telemetry.Telemetry
+	EventSink   *events.Sink
 }
 
 // Handler serves watchface and health endpoints with panic recovery and structured logs.
@@ -100,9 +102,10 @@ type Handler struct {
 	refInterval  int
 	logger       *slog.Logger
 	telemetry    *telemetry.Telemetry
+	eventSink    *events.Sink
 	ready        atomic.Bool
 	seq          atomic.Uint64
-	handleYAFace func(w http.ResponseWriter, r *http.Request, requestID string)
+	handleYAFace func(w http.ResponseWriter, r *http.Request, requestID string, start time.Time, ev **events.WatchUsageEvent)
 }
 
 // New constructs a ready Handler.
@@ -130,6 +133,7 @@ func New(cfg Config) *Handler {
 		refInterval: refInterval,
 		logger:      logger,
 		telemetry:   cfg.Telemetry,
+		eventSink:   cfg.EventSink,
 	}
 	h.ready.Store(true)
 	h.handleYAFace = h.serveYAFaceStub
@@ -218,12 +222,13 @@ func (h *Handler) serveWithRecovery(
 	w http.ResponseWriter,
 	r *http.Request,
 	route string,
-	fn func(http.ResponseWriter, *http.Request, string),
+	fn func(http.ResponseWriter, *http.Request, string, time.Time, **events.WatchUsageEvent),
 ) {
 	start := time.Now()
 	requestID := h.NextRequestID()
 	statusCode := http.StatusOK
 	rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
+	var ev *events.WatchUsageEvent
 
 	defer func() {
 		panicked := false
@@ -257,6 +262,11 @@ func (h *Handler) serveWithRecovery(
 		if !panicked && rec.wroteHeader {
 			statusCode = rec.code
 		}
+		if ev != nil && (statusCode == http.StatusOK || statusCode == http.StatusInternalServerError || statusCode == http.StatusServiceUnavailable) {
+			ev.HTTPStatus = statusCode
+			ev.DurationMS = durMS
+			h.eventSink.Enqueue(*ev)
+		}
 		switch {
 		case statusCode >= 500:
 			// Panic already logged above at ERROR; avoid duplicate error noise for non-panic 5xx later.
@@ -277,10 +287,10 @@ func (h *Handler) serveWithRecovery(
 		}
 	}()
 
-	fn(rec, r, requestID)
+	fn(rec, r, requestID, start, &ev)
 }
 
-func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, requestID string) {
+func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, requestID string, start time.Time, evSlot **events.WatchUsageEvent) {
 	q, errDesc := parseWatchQuery(r.URL.RawQuery)
 	if errDesc != "" {
 		if errDesc == errMissingDID {
@@ -297,6 +307,9 @@ func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, reques
 		return
 	}
 
+	ev := buildBaseEvent(q, requestID, start)
+	*evSlot = ev
+
 	notImplemented := "Not Implemented"
 	stubStatus := RequestStatus{
 		StatusCode:       -1,
@@ -307,6 +320,7 @@ func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, reques
 	var locStatus, weatherStatus, exchangeStatus RequestStatus
 	if q.hasCoords {
 		locStatus = stubStatus
+		ev.LocationSource = events.SourceError
 		if q.weatherErr != "" {
 			desc := q.weatherErr
 			weatherStatus = RequestStatus{
@@ -314,8 +328,10 @@ func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, reques
 				ErrorDescription: &desc,
 				ErrorCode:        http.StatusBadRequest,
 			}
+			ev.WeatherSource = events.SourceError
 		} else if q.weatherProvider != "" {
 			weatherStatus = stubStatus
+			ev.WeatherSource = events.SourceError
 		}
 	}
 	if q.exchangeErr != "" {
@@ -325,8 +341,10 @@ func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, reques
 			ErrorDescription: &desc,
 			ErrorCode:        http.StatusBadRequest,
 		}
+		ev.ExchangeSource = events.SourceError
 	} else if q.hasExchange {
 		exchangeStatus = stubStatus
+		ev.ExchangeSource = events.SourceError
 	}
 
 	resp := WatchResponse{
@@ -338,6 +356,34 @@ func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, reques
 		Exchange:      ExchangeSection{Status: exchangeStatus},
 	}
 	h.writeJSON(w, http.StatusOK, resp)
+}
+
+func buildBaseEvent(q watchQuery, requestID string, start time.Time) *events.WatchUsageEvent {
+	ev := &events.WatchUsageEvent{
+		RequestID:                requestID,
+		RequestTime:              events.FormatRequestTime(start),
+		DeviceID:                 q.deviceID,
+		AppName:                  events.StringPtr(q.appName),
+		DeviceName:               events.StringPtr(q.deviceName),
+		FaceVersion:              events.StringPtr(q.faceVersion),
+		FrameworkVersion:         events.StringPtr(q.frameworkVersion),
+		CIQVersion:               events.StringPtr(q.ciqVersion),
+		WeatherProviderRequested: events.StringPtr(q.weatherProviderRequested),
+		BaseCurrency:             events.StringPtr(q.baseCurrencyRaw),
+		TargetCurrency:           events.StringPtr(q.targetCurrencyRaw),
+		LocationSource:           events.SourceSkipped,
+		WeatherSource:            events.SourceSkipped,
+		ExchangeSource:           events.SourceSkipped,
+	}
+	if q.hasCoords {
+		ev.Lat = events.Float64Ptr(events.RoundCoord(q.lat))
+		ev.Lon = events.Float64Ptr(events.RoundCoord(q.lon))
+	}
+	if q.baseCurrencyRaw != "" && q.targetCurrencyRaw != "" && q.exchangeErr == "" {
+		ev.BaseCurrency = events.StringPtr(strings.ToUpper(q.baseCurrencyRaw))
+		ev.TargetCurrency = events.StringPtr(strings.ToUpper(q.targetCurrencyRaw))
+	}
+	return ev
 }
 
 func isYAFacePath(path string) bool {

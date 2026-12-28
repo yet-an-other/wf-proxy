@@ -34,6 +34,9 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 	tel.RecordHTTPRequest(context.Background(), "/watch-api/v2/YAFace", "200", 150*time.Millisecond)
 	tel.IncHTTPInflight(context.Background(), -1)
 	tel.RecordRateLimitRejected(context.Background(), "missing_device_id")
+	tel.SetS3PendingEventsSource(func() int64 { return 42 })
+	tel.RecordS3Flush(context.Background(), "ok")
+	tel.RecordS3EventsDropped(context.Background(), "channel_full", 2)
 
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(context.Background(), &rm); err != nil {
@@ -66,6 +69,9 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 		"wf_proxy.http.request.duration",
 		"wf_proxy.http.inflight",
 		"wf_proxy.rate_limit.rejected",
+		"wf_proxy.s3.flushes",
+		"wf_proxy.s3.events_dropped",
+		"wf_proxy.s3.pending_events",
 		"wf_proxy_process_start_time_seconds",
 		"wf_proxy_runtime_mem_alloc_bytes",
 		"wf_proxy_runtime_mem_sys_bytes",
@@ -91,6 +97,19 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 	reason, ok := rej.DataPoints[0].Attributes.Value("reason")
 	if !ok || reason.AsString() != "missing_device_id" {
 		t.Errorf("reason attr = %v, want missing_device_id", reason)
+	}
+
+	pending, ok := found["wf_proxy.s3.pending_events"].Data.(metricdata.Gauge[int64])
+	if !ok || len(pending.DataPoints) != 1 || pending.DataPoints[0].Value != 42 {
+		t.Fatalf("unexpected s3.pending_events data: %#v", found["wf_proxy.s3.pending_events"].Data)
+	}
+	flushes, ok := found["wf_proxy.s3.flushes"].Data.(metricdata.Sum[int64])
+	if !ok || len(flushes.DataPoints) != 1 || flushes.DataPoints[0].Value != 1 {
+		t.Fatalf("unexpected s3.flushes data: %#v", found["wf_proxy.s3.flushes"].Data)
+	}
+	drops, ok := found["wf_proxy.s3.events_dropped"].Data.(metricdata.Sum[int64])
+	if !ok || len(drops.DataPoints) != 1 || drops.DataPoints[0].Value != 2 {
+		t.Fatalf("unexpected s3.events_dropped data: %#v", found["wf_proxy.s3.events_dropped"].Data)
 	}
 }
 
