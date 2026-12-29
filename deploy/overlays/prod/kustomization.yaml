@@ -1,0 +1,53 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+images:
+  - name: ghcr.io/yet-an-other/wf-proxy
+    newTag: sha-483a542
+
+patches:
+  - target:
+      group: cert-manager.io
+      version: v1
+      kind: Certificate
+      name: wf-proxy-tls
+    patch: |-
+      - op: replace
+        path: /spec/dnsNames/0
+        value: watch.ivan-b.com
+  - target:
+      group: traefik.io
+      version: v1alpha1
+      kind: IngressRoute
+      name: wf-proxy-health
+    patch: |-
+      - op: replace
+        path: /spec/routes/0/match
+        value: Host(`watch.ivan-b.com`) && Path(`/watch-api/health`)
+  - target:
+      group: traefik.io
+      version: v1alpha1
+      kind: IngressRoute
+      name: wf-proxy-api
+    patch: |-
+      - op: replace
+        path: /spec/routes/0/match
+        value: Host(`watch.ivan-b.com`) && PathPrefix(`/watch-api`)
+  # Temporary ceiling while watch-cluster reverse-proxies legacy ivan-b.com/watch-api
+  # traffic from its node egress IPs. Remove once watch-cluster is retired and all
+  # clients hit the new VM directly (returning to base average: 60, burst: 20).
+  - target:
+      group: traefik.io
+      version: v1alpha1
+      kind: Middleware
+      name: wf-proxy-ratelimit
+    patch: |-
+      - op: replace
+        path: /spec/rateLimit/average
+        value: 600
+      - op: replace
+        path: /spec/rateLimit/burst
+        value: 100
