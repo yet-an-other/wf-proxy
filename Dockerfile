@@ -5,7 +5,8 @@ ARG TARGETARCH
 ARG VERSION=dev
 
 WORKDIR /src
-COPY src/go.mod ./
+COPY src/go.mod src/go.sum ./
+RUN go mod download
 COPY src/cmd ./cmd
 COPY src/internal ./internal
 
