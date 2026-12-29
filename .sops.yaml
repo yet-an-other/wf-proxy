@@ -3,4 +3,4 @@
 # before encrypting *.sops.env files.
 creation_rules:
   - path_regex: \.sops\.env$
-    age: age1replacewithyouractualagepublickeyxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    age: age1cy3v9gmgsmmac479e9cnrpln8haharhp0kejws970k2v8h4ng97qw77mk6
