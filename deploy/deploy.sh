@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   echo "Usage: $0 <staging|prod>" >&2
-  echo "Optional: KUBE_CONTEXT=<context> $0 <staging|prod>" >&2
+  echo "Optional: KUBE_CONTEXT=<ctx> SSH_HOST=<host|''> TUNNEL_LOCAL_PORT=<port> $0 <staging|prod>" >&2
   exit 1
 }
 
@@ -13,11 +13,24 @@ fi
 
 env_name="$1"
 case "$env_name" in
-  staging|prod) ;;
+  staging)
+    KUBE_CONTEXT="${KUBE_CONTEXT:-watch-staging}"
+    SSH_HOST="${SSH_HOST-watch-staging}"
+    TUNNEL_LOCAL_PORT="${TUNNEL_LOCAL_PORT:-16443}"
+    ;;
+  prod)
+    KUBE_CONTEXT="${KUBE_CONTEXT:-watch-prod}"
+    SSH_HOST="${SSH_HOST-watch-prod}"
+    TUNNEL_LOCAL_PORT="${TUNNEL_LOCAL_PORT:-26443}"
+    ;;
   *) usage ;;
 esac
 
-for cmd in sops kubectl; do
+required_cmds=(sops kubectl)
+if [[ -n "$SSH_HOST" ]]; then
+  required_cmds+=(ssh)
+fi
+for cmd in "${required_cmds[@]}"; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "error: required command not found: $cmd" >&2
     exit 1
@@ -46,12 +59,28 @@ fi
 
 # Decrypt into a mode-0600 temp file outside the git repo and remove it on exit or signal.
 tmp_env=""
+tunnel_ctl=""
 cleanup() {
+  if [[ -n "$tunnel_ctl" && -S "$tunnel_ctl" ]]; then
+    ssh -S "$tunnel_ctl" -O exit "$SSH_HOST" >/dev/null 2>&1 || true
+    rm -f "$tunnel_ctl"
+  fi
   if [[ -n "$tmp_env" && -f "$tmp_env" ]]; then
     rm -f "$tmp_env"
   fi
 }
 trap cleanup EXIT INT TERM
+
+if [[ -n "$SSH_HOST" ]]; then
+  # ControlMaster -f backgrounds only after auth and port-forward succeed.
+  tunnel_ctl="$(umask 077 && mktemp -u "${TMPDIR:-/tmp}/wf-proxy-ssh-${env_name}.XXXXXX")"
+  ssh -M -S "$tunnel_ctl" -f -N \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=3 \
+    -L "127.0.0.1:${TUNNEL_LOCAL_PORT}:127.0.0.1:6443" \
+    "$SSH_HOST"
+fi
 
 tmp_env="$(umask 077 && mktemp "${TMPDIR:-/tmp}/wf-proxy-${env_name}.XXXXXX")"
 sops --decrypt --input-type dotenv --output-type dotenv "$sops_file" > "$tmp_env"
