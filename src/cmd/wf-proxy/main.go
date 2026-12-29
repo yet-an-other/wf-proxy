@@ -14,6 +14,7 @@ import (
 	"github.com/yet-an-other/wf-proxy/internal/config"
 	"github.com/yet-an-other/wf-proxy/internal/events"
 	"github.com/yet-an-other/wf-proxy/internal/httpapi"
+	"github.com/yet-an-other/wf-proxy/internal/ratelimit"
 	"github.com/yet-an-other/wf-proxy/internal/telemetry"
 )
 
@@ -73,6 +74,9 @@ func main() {
 	tel.SetS3PendingEventsSource(sink.PendingEvents)
 	sink.Start()
 
+	limiter := ratelimit.New(ratelimit.Config{})
+	tel.SetCacheEntriesSource("rate_limit", limiter.Len)
+
 	handler := httpapi.New(httpapi.Config{
 		Version:     version,
 		ProcessID:   processID,
@@ -80,6 +84,7 @@ func main() {
 		Logger:      logger,
 		Telemetry:   tel,
 		EventSink:   sink,
+		RateLimiter: limiter,
 	})
 
 	srv := &http.Server{

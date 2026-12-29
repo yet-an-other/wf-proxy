@@ -35,6 +35,7 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 	tel.IncHTTPInflight(context.Background(), -1)
 	tel.RecordRateLimitRejected(context.Background(), "missing_device_id")
 	tel.SetS3PendingEventsSource(func() int64 { return 42 })
+	tel.SetCacheEntriesSource("rate_limit", func() int64 { return 7 })
 	tel.RecordS3Flush(context.Background(), "ok")
 	tel.RecordS3EventsDropped(context.Background(), "channel_full", 2)
 
@@ -69,6 +70,7 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 		"wf_proxy.http.request.duration",
 		"wf_proxy.http.inflight",
 		"wf_proxy.rate_limit.rejected",
+		"wf_proxy.cache.entries",
 		"wf_proxy.s3.flushes",
 		"wf_proxy.s3.events_dropped",
 		"wf_proxy.s3.pending_events",
@@ -102,6 +104,14 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 	pending, ok := found["wf_proxy.s3.pending_events"].Data.(metricdata.Gauge[int64])
 	if !ok || len(pending.DataPoints) != 1 || pending.DataPoints[0].Value != 42 {
 		t.Fatalf("unexpected s3.pending_events data: %#v", found["wf_proxy.s3.pending_events"].Data)
+	}
+	cacheEntries, ok := found["wf_proxy.cache.entries"].Data.(metricdata.Gauge[int64])
+	if !ok || len(cacheEntries.DataPoints) != 1 || cacheEntries.DataPoints[0].Value != 7 {
+		t.Fatalf("unexpected cache.entries data: %#v", found["wf_proxy.cache.entries"].Data)
+	}
+	cacheAttr, ok := cacheEntries.DataPoints[0].Attributes.Value("cache")
+	if !ok || cacheAttr.AsString() != "rate_limit" {
+		t.Errorf("cache attr = %v, want rate_limit", cacheAttr)
 	}
 	flushes, ok := found["wf_proxy.s3.flushes"].Data.(metricdata.Sum[int64])
 	if !ok || len(flushes.DataPoints) != 1 || flushes.DataPoints[0].Value != 1 {

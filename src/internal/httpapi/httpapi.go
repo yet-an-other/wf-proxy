@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yet-an-other/wf-proxy/internal/events"
+	"github.com/yet-an-other/wf-proxy/internal/ratelimit"
 	"github.com/yet-an-other/wf-proxy/internal/telemetry"
 )
 
@@ -93,6 +94,7 @@ type Config struct {
 	Logger      *slog.Logger
 	Telemetry   *telemetry.Telemetry
 	EventSink   *events.Sink
+	RateLimiter *ratelimit.Limiter
 }
 
 // Handler serves watchface and health endpoints with panic recovery and structured logs.
@@ -103,6 +105,7 @@ type Handler struct {
 	logger       *slog.Logger
 	telemetry    *telemetry.Telemetry
 	eventSink    *events.Sink
+	rateLimiter  *ratelimit.Limiter
 	ready        atomic.Bool
 	seq          atomic.Uint64
 	handleYAFace func(w http.ResponseWriter, r *http.Request, requestID string, start time.Time, ev **events.WatchUsageEvent)
@@ -134,6 +137,7 @@ func New(cfg Config) *Handler {
 		logger:      logger,
 		telemetry:   cfg.Telemetry,
 		eventSink:   cfg.EventSink,
+		rateLimiter: cfg.RateLimiter,
 	}
 	h.ready.Store(true)
 	h.handleYAFace = h.serveYAFaceStub
@@ -245,15 +249,7 @@ func (h *Handler) serveWithRecovery(
 				"stack", string(debug.Stack()),
 			)
 			if !rec.wroteHeader {
-				msg := "Internal Server Error"
-				desc := "Server Error: temporarily unable to process request"
-				h.writeJSON(w, http.StatusInternalServerError, ErrorResponse{
-					StatusCode:    http.StatusInternalServerError,
-					StatusMessage: &msg,
-					Description:   &desc,
-					TraceID:       &requestID,
-					ServerVersion: h.version,
-				})
+				h.writeError(w, http.StatusInternalServerError, "Server Error: temporarily unable to process request", requestID)
 			}
 		}
 
@@ -296,15 +292,17 @@ func (h *Handler) serveYAFaceStub(w http.ResponseWriter, r *http.Request, reques
 		if errDesc == errMissingDID {
 			h.telemetry.RecordRateLimitRejected(r.Context(), "missing_device_id")
 		}
-		msg := http.StatusText(http.StatusBadRequest)
-		h.writeJSON(w, http.StatusBadRequest, ErrorResponse{
-			StatusCode:    http.StatusBadRequest,
-			StatusMessage: &msg,
-			Description:   &errDesc,
-			TraceID:       &requestID,
-			ServerVersion: h.version,
-		})
+		h.writeError(w, http.StatusBadRequest, errDesc, requestID)
 		return
+	}
+
+	if h.rateLimiter != nil {
+		if res := h.rateLimiter.Allow(q.deviceID); !res.Allowed {
+			h.telemetry.RecordRateLimitRejected(r.Context(), string(res.Reason))
+			w.Header().Set("Retry-After", strconv.Itoa(res.RetryAfter))
+			h.writeError(w, http.StatusTooManyRequests, fmt.Sprintf("Too many requests, retry after %d", res.RetryAfter), requestID)
+			return
+		}
 	}
 
 	ev := buildBaseEvent(q, requestID, start)
@@ -395,6 +393,17 @@ func writePlain(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(body))
+}
+
+func (h *Handler) writeError(w http.ResponseWriter, status int, desc, requestID string) {
+	msg := http.StatusText(status)
+	h.writeJSON(w, status, ErrorResponse{
+		StatusCode:    status,
+		StatusMessage: &msg,
+		Description:   &desc,
+		TraceID:       &requestID,
+		ServerVersion: h.version,
+	})
 }
 
 func (h *Handler) writeJSON(w http.ResponseWriter, status int, v any) {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -65,6 +66,8 @@ type Telemetry struct {
 	s3Flushes         metric.Int64Counter
 	s3EventsDropped   metric.Int64Counter
 	s3PendingSource   atomic.Pointer[func() int64]
+	cacheMu           sync.RWMutex
+	cacheSources      map[string]func() int64
 }
 
 // New initializes Service Telemetry (metrics and operational logs only, no traces).
@@ -188,6 +191,10 @@ func (t *Telemetry) initInstruments(meter metric.Meter) error {
 	if err != nil {
 		return err
 	}
+	cacheEntriesGauge, err := meter.Int64ObservableGauge("wf_proxy.cache.entries", metric.WithUnit("{entry}"))
+	if err != nil {
+		return err
+	}
 
 	startTime := float64(time.Now().UnixNano()) / 1e9
 	startGauge, err := meter.Float64ObservableGauge("wf_proxy_process_start_time_seconds", metric.WithUnit("s"))
@@ -219,8 +226,21 @@ func (t *Telemetry) initInstruments(meter metric.Meter) error {
 		} else {
 			o.ObserveInt64(s3PendingGauge, 0)
 		}
+		type namedSource struct {
+			name string
+			fn   func() int64
+		}
+		t.cacheMu.RLock()
+		sources := make([]namedSource, 0, len(t.cacheSources))
+		for name, fn := range t.cacheSources {
+			sources = append(sources, namedSource{name: name, fn: fn})
+		}
+		t.cacheMu.RUnlock()
+		for _, s := range sources {
+			o.ObserveInt64(cacheEntriesGauge, s.fn(), metric.WithAttributes(attribute.String("cache", s.name)))
+		}
 		return nil
-	}, startGauge, allocGauge, sysGauge, goroutinesGauge, s3PendingGauge)
+	}, startGauge, allocGauge, sysGauge, goroutinesGauge, s3PendingGauge, cacheEntriesGauge)
 	return err
 }
 
@@ -276,6 +296,23 @@ func (t *Telemetry) SetS3PendingEventsSource(fn func() int64) {
 		return
 	}
 	t.s3PendingSource.Store(&fn)
+}
+
+// SetCacheEntriesSource registers the callback reported by wf_proxy.cache.entries{cache=<name>}.
+func (t *Telemetry) SetCacheEntriesSource(cache string, fn func() int64) {
+	if t == nil {
+		return
+	}
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	if fn == nil {
+		delete(t.cacheSources, cache)
+		return
+	}
+	if t.cacheSources == nil {
+		t.cacheSources = make(map[string]func() int64)
+	}
+	t.cacheSources[cache] = fn
 }
 
 // Shutdown flushes and shuts down OTel MeterProvider and LoggerProvider.
