@@ -196,15 +196,31 @@ func ParseJWTExp(token string) (time.Time, error) {
 	}
 
 	var claims struct {
-		Exp *float64 `json:"exp"`
+		Exp json.RawMessage `json:"exp"`
 	}
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		return time.Time{}, fmt.Errorf("invalid JWT payload JSON: %w", err)
 	}
-	if claims.Exp == nil || math.IsNaN(*claims.Exp) || math.IsInf(*claims.Exp, 0) || *claims.Exp <= 0 {
+	if len(claims.Exp) == 0 {
 		return time.Time{}, fmt.Errorf("JWT payload missing valid numeric exp claim")
 	}
-	return time.Unix(int64(*claims.Exp), 0).UTC(), nil
+
+	var exp float64
+	if err := json.Unmarshal(claims.Exp, &exp); err != nil {
+		var expStr string
+		if strErr := json.Unmarshal(claims.Exp, &expStr); strErr != nil {
+			return time.Time{}, fmt.Errorf("JWT payload missing valid numeric exp claim")
+		}
+		parsed, parseErr := strconv.ParseFloat(strings.TrimSpace(expStr), 64)
+		if parseErr != nil {
+			return time.Time{}, fmt.Errorf("JWT payload missing valid numeric exp claim")
+		}
+		exp = parsed
+	}
+	if math.IsNaN(exp) || math.IsInf(exp, 0) || exp <= 0 {
+		return time.Time{}, fmt.Errorf("JWT payload missing valid numeric exp claim")
+	}
+	return time.Unix(int64(exp), 0).UTC(), nil
 }
 
 // OpenWeatherEnabled reports whether OpenWeatherMap weather lookup is enabled.

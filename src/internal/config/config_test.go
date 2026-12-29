@@ -192,7 +192,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		{
 			name: "APPLE_WEATHERKIT_TOKEN non-numeric exp claim",
 			env:  validLocalEnv(map[string]string{"APPLE_WEATHERKIT_TOKEN": makeTestJWT(`{"exp":"2030-01-01"}`)}),
-			want: "invalid JWT payload JSON",
+			want: "missing valid numeric exp",
 		},
 		{
 			name: "APPLE_WEATHERKIT_TOKEN zero exp claim",
@@ -375,5 +375,16 @@ func TestWeatherKitTokenExpiryLogging(t *testing.T) {
 				t.Errorf("log exp = %v, want %q", rec["exp"], tc.exp.UTC().Format(time.RFC3339))
 			}
 		})
+	}
+}
+
+func TestParseJWTExpStringEncoded(t *testing.T) {
+	got, err := ParseJWTExp(makeTestJWT(`{"iat":"1685277058","exp":"1906201837"}`))
+	if err != nil {
+		t.Fatalf("ParseJWTExp string exp unexpected error: %v", err)
+	}
+	want := time.Unix(1906201837, 0).UTC()
+	if !got.Equal(want) {
+		t.Fatalf("ParseJWTExp = %v, want %v", got, want)
 	}
 }
