@@ -6,7 +6,7 @@ resources:
 
 images:
   - name: ghcr.io/yet-an-other/wf-proxy
-    newTag: sha-1f3c10e
+    newTag: sha-2f83795
 
 patches:
   - target:
