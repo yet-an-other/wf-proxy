@@ -1,0 +1,37 @@
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: wf-proxy-health
+  namespace: wf-proxy
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`example.invalid`) && Path(`/watch-api/health`)
+      kind: Rule
+      priority: 1000
+      services:
+        - name: wf-proxy
+          port: 8080
+  tls:
+    secretName: wf-proxy-tls
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: wf-proxy-api
+  namespace: wf-proxy
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`example.invalid`) && PathPrefix(`/watch-api`)
+      kind: Rule
+      middlewares:
+        - name: wf-proxy-ratelimit
+          namespace: wf-proxy
+      services:
+        - name: wf-proxy
+          port: 8080
+  tls:
+    secretName: wf-proxy-tls

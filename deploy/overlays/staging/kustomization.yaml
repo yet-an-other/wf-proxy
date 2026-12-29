@@ -1,0 +1,38 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+images:
+  - name: ghcr.io/yet-an-other/wf-proxy
+    newTag: sha-9c44d08
+
+patches:
+  - target:
+      group: cert-manager.io
+      version: v1
+      kind: Certificate
+      name: wf-proxy-tls
+    patch: |-
+      - op: replace
+        path: /spec/dnsNames/0
+        value: watch.bdgn.me
+  - target:
+      group: traefik.io
+      version: v1alpha1
+      kind: IngressRoute
+      name: wf-proxy-health
+    patch: |-
+      - op: replace
+        path: /spec/routes/0/match
+        value: Host(`watch.bdgn.me`) && Path(`/watch-api/health`)
+  - target:
+      group: traefik.io
+      version: v1alpha1
+      kind: IngressRoute
+      name: wf-proxy-api
+    patch: |-
+      - op: replace
+        path: /spec/routes/0/match
+        value: Host(`watch.bdgn.me`) && PathPrefix(`/watch-api`)

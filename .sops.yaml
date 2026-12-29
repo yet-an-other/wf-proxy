@@ -1,0 +1,6 @@
+# SOPS encryption rules for wf-proxy secrets.
+# Replace the placeholder age public key with your real key (age-keygen -y ~/.config/sops/age/keys.txt)
+# before encrypting *.sops.env files.
+creation_rules:
+  - path_regex: \.sops\.env$
+    age: age1replacewithyouractualagepublickeyxxxxxxxxxxxxxxxxxxxxxxxxxxx
