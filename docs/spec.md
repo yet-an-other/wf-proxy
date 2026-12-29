@@ -412,7 +412,7 @@ Single consolidated dashboard with `$env` variable (`"prod"` | `"staging"`, defa
 
 ### 4.4 Synthetic Monitoring, 13 alert rules, `ntfy`, and `observability/sync.sh`
 
-- **Synthetic Monitoring HTTP check**: job `wf-proxy-health`, `GET https://ivan-b.com/watch-api/health`, frequency `60s`, timeout `5000ms`, expect HTTP `200` + body `ok`, valid TLS required, 1 EU probe (`Frankfurt` or `Amsterdam`).
+- **Synthetic Monitoring HTTP check**: job `wf-proxy-health`, `GET https://watch.ivan-b.com/watch-api/health`, frequency `60s`, timeout `5000ms`, expect HTTP `200` + body `ok`, valid TLS required, 1 EU probe (`Frankfurt` or `Amsterdam`).
 - **Unified Alerting rule group (`wf-proxy-prod`, interval `1m`)**:
 
 | Rule | Severity | `for` | `noDataState` | PromQL expression |
@@ -562,9 +562,6 @@ See [ADR 0005](./adr/0005-single-node-k3s-hosting-and-deployment-topology.md).
 - **Hosts**: Single provider-agnostic 4 vCPU / 8 GB EU VM (Hetzner `CX33` primary, OVHcloud `VPS-2` or Netcup `VPS Lite 2 G12.5s` fallback) plus a matching internal Proxmox staging VM (4 vCPU / 8 GB / 80 GB, provisioned in `homelab-v3`). Both run one shared K3s bootstrap (Kine/SQLite, bundled Traefik v3 with `service.spec.externalTrafficPolicy: Local`, `cert-manager` Cloudflare DNS-01 `ClusterIssuer/letsencrypt-dns`, firewall allowing only `80/tcp`, `443/tcp`, and custom SSH port while keeping `6443` private).
 - **Kustomize layout (`deploy/`)**:
   - `deploy/base/`: `Namespace/wf-proxy`, `Deployment` (`replicas: 2`, `RollingUpdate` `maxSurge: 1` `maxUnavailable: 0`, `requests: 64Mi / 50m`, `limits: 256Mi` no CPU limit, `POD_NAME` Downward API env, `readinessProbe` `/health/ready`, `livenessProbe` `/health/live`, `lifecycle.preStop.sleep.seconds: 5`, `terminationGracePeriodSeconds: 35`), `PodDisruptionBudget` (`minAvailable: 1`), `Service` (`:8080`), Traefik `RateLimit` `Middleware` (`average: 60`, `period: 1m`, `burst: 20`, `ipStrategy.depth: 0`), split `IngressRoute`s (rate-limit-exempt `Path('/watch-api/health')` and rate-limited `PathPrefix('/watch-api')`), `Certificate` (`letsencrypt-dns`).
-  - `deploy/overlays/staging/`: hostname `watch.bdgn.me`, `staging.sops.env` (`ENV=staging`, `ib.wf-proxy-events-staging` 7-day bucket), omits `/yas-api/` transition proxy.
-  - `deploy/overlays/prod/`: hostname `ivan-b.com`, `prod.sops.env` (`ENV=prod`, `ib.wf-proxy-events`, zero `"none"` values), plus one removable `/yas-api/` transition proxy manifest:
-    - Headless `Service` (`clusterIP: None`, no selector, port `443`) + manual `EndpointSlice` (`discovery.k8s.io/v1`, IPv4 `49.13.47.129:443`, `conditions.ready: true`).
-    - Traefik `ServersTransport` (`sailingapp-legacy-tls` in `wf-proxy`, `serverName: "ivan-b.com"`, `insecureSkipVerify: false`).
-    - Dedicated `IngressRoute` matching `Host('ivan-b.com') && PathPrefix('/yas-api/')` with no watchface `RateLimit`, `scheme: https`, `passHostHeader: true`, `serversTransport: sailingapp-legacy-tls`, using the new VM's `ivan-b.com` TLS secret.
+  - `deploy/overlays/staging/`: hostname `watch.bdgn.me`, `staging.sops.env` (`ENV=staging`, `ib.wf-proxy-events-staging` 7-day bucket), keeps base `RateLimit` (`average: 60`, `burst: 20`).
+  - `deploy/overlays/prod/`: permanent hostname `watch.ivan-b.com`, `prod.sops.env` (`ENV=prod`, `ib.wf-proxy-events`, zero `"none"` values), no `/yas-api/` proxy (sailing stays on `ivan-b.com` on the old cluster). Temporarily patches `Middleware/wf-proxy-ratelimit` to `average: 600`, `burst: 100` (still `ipStrategy.depth: 0`) while `watch-cluster` reverse-proxies legacy `ivan-b.com/watch-api` traffic from its node egress IPs; remove that patch once the old cluster is retired.
   - `deploy/deploy.sh staging|prod`: decrypts `<env>.sops.env` via `sops -d`, applies the Kustomize overlay to the target kubeconfig context, and waits for rollout status. Never commits plaintext secrets.

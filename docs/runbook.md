@@ -1,6 +1,6 @@
 # wf-proxy operational runbook
 
-Step-by-step guide for provisioning prerequisites, running the staging gate on `watch.bdgn.me`, cutting over `ivan-b.com` from `watch-cluster` (`49.13.47.129`), rolling back if needed, and safely retiring the old `watchface` workloads after a 7-day soak.
+Step-by-step guide for provisioning prerequisites, running the staging gate on `watch.bdgn.me`, deploying production on `watch.ivan-b.com`, cutting over `ivan-b.com/watch-api` via `watch-cluster` reverse proxy, rolling back if needed, and safely retiring the old `watchface` workloads after a 7-day soak.
 
 See [docs/spec.md](./spec.md) for architecture and wire contracts, and [ADR 0005](./adr/0005-single-node-k3s-hosting-and-deployment-topology.md) for hosting topology.
 
@@ -16,20 +16,21 @@ See [docs/spec.md](./spec.md) for architecture and wire contracts, and [ADR 0005
 4. Create Grafana Cloud OTLP push credentials, a Grafana Cloud Service Account token (dashboards, folders, alerting), and a Synthetic Monitoring access token.
 5. Populate and encrypt `deploy/overlays/staging/staging.sops.env` using SOPS/`age` (`ENV=staging`, shared read-only upstream API keys, staging S3 bucket and IAM creds, Grafana Cloud OTLP endpoint and headers).
 
-### Production prerequisites (`ivan-b.com`)
+### Production prerequisites (`watch.ivan-b.com`)
 
 1. Provision the cloud 4 vCPU / 8 GB EU VM (Hetzner `CX33`, or OVHcloud `VPS-2` / Netcup `VPS Lite 2 G12.5s` fallback) with the exact same K3s bootstrap and firewall (`80/tcp`, `443/tcp`, custom SSH port; `6443` closed publicly behind SSH tunnel or WireGuard).
-2. Create the dedicated production AWS S3 bucket in `eu-central-1` (for example `ib.wf-proxy-events`) on **indefinite S3 Standard** with a 1-day abort-incomplete-multipart lifecycle rule.
-3. Create two separate production IAM credentials:
+2. In Cloudflare DNS, create `watch.ivan-b.com` as **DNS-only (grey cloud)** and **IPv4-only (`A` record only, no `AAAA`)** pointing to `<new-vm-ip>` so real client IPs reach Traefik `ipStrategy.depth: 0` untouched. Leave `ivan-b.com` (`A 49.13.47.129`) and `zitadel.ivan-b.com` (`A 49.13.47.129`) untouched.
+3. Create the dedicated production AWS S3 bucket in `eu-central-1` (for example `ib.wf-proxy-events`) on **indefinite S3 Standard** with a 1-day abort-incomplete-multipart lifecycle rule.
+4. Create two separate production IAM credentials:
    - Write-only replica IAM user: `s3:PutObject` on `arn:aws:s3:::ib.wf-proxy-events/raw/*`.
    - Local DuckDB analytics/compaction IAM profile: `s3:ListBucket` on the bucket, `s3:GetObject` on `*`, `s3:PutObject` on `daily/*`, `s3:DeleteObject` on `raw/*`.
-4. Provision the write-only `ntfy` user and Bearer token on `https://ntfy.bdgn.me` (`prox-n2` LXC):
+5. Provision the write-only `ntfy` user and Bearer token on `https://ntfy.bdgn.me` (`prox-n2` LXC):
    ```sh
    ntfy user add --role=user grafana-wf-proxy
    ntfy access grafana-wf-proxy wf-proxy write-only
    ntfy token add --label="grafana-cloud-wf-proxy" grafana-wf-proxy
    ```
-5. Populate and encrypt `deploy/overlays/prod/prod.sops.env` (`ENV=prod`, zero `"none"` values) and `observability/observability.sops.env` (Grafana URL, Service Account token, Synthetic Monitoring token, `ntfy` Bearer token, datasource UIDs).
+6. Populate and encrypt `deploy/overlays/prod/prod.sops.env` (`ENV=prod`, zero `"none"` values) and `observability/observability.sops.env` (Grafana URL, Service Account token, Synthetic Monitoring token, `ntfy` Bearer token, datasource UIDs).
 
 ---
 
@@ -66,87 +67,72 @@ Run every destructive and end-to-end check on internal staging before touching p
 
 ---
 
-## 3. Production pre-cutover and DNS cutover
+## 3. Production deployment and `watch-cluster` reverse-proxy cutover
 
-1. **Deploy prod K3s workload**: run `./deploy/deploy.sh prod`. Wait for `cert-manager` Cloudflare DNS-01 to mark `ivan-b.com` `Certificate` `Ready` and both `wf-proxy` replicas `Ready`.
-2. **Verify prod pod startup**: check internal `/health/ready` (`serverVersion`), WeatherKit JWT `exp` `INFO` log (no `<30d` `WARN` or expired `ERROR`), and `deployment_environment_name="prod"` metrics arriving in Grafana Cloud (`wf-proxy Operations` with `$env="prod"`).
-3. **Verify prod routes before DNS flip** (replace `<new-vm-ip>` with the cloud VM IPv4):
+1. **Provision Grafana dashboard, alerts, and Synthetic Monitoring (optional pre-deploy `ntfy` proof)**:
+   ```sh
+   ./observability/sync.sh
+   ```
+   Running this right before deploying `wf-proxy` lets `wf-proxy-health` probe `https://watch.ivan-b.com/watch-api/health` while it is still unreachable and fire `WfProxyEndpointDown` once after 3 minutes as an intentional end-to-end `ntfy` delivery proof (`[FIRING]`, priority `4`). (Alternatively, deploy first and use Grafana's contact-point Test button.)
+2. **Deploy prod K3s workload**: run `./deploy/deploy.sh prod`. Wait for `cert-manager` Cloudflare DNS-01 to mark `watch.ivan-b.com` `Certificate` `Ready` and both `wf-proxy` replicas `Ready`.
+3. **Verify prod pod startup**: check internal `/health/ready` (`serverVersion`), WeatherKit JWT `exp` `INFO` log (no `<30d` `WARN` or expired `ERROR`), `deployment_environment_name="prod"` metrics arriving in Grafana Cloud (`wf-proxy Operations` with `$env="prod"`), and `WfProxyEndpointDown` clearing (`[RESOLVED]`, priority `2`).
+4. **Verify `watch.ivan-b.com` directly before switching live traffic**:
    - Health and TLS check:
      ```sh
-     curl -i --resolve ivan-b.com:443:<new-vm-ip> https://ivan-b.com/watch-api/health
+     curl -i https://watch.ivan-b.com/watch-api/health
      ```
-     Expect `200 ok` with a valid Let's Encrypt certificate for `ivan-b.com`.
+     Expect `200 ok` with a valid Let's Encrypt certificate for `watch.ivan-b.com`.
    - Non-destructive read-only parity pass (never run the destructive IP rate-limit burst on prod):
      ```sh
      go -C src test -tags=parity -v ./internal/... \
        -old https://ivan-b.com \
-       -new https://ivan-b.com \
-       -new-ip <new-vm-ip>
+       -new https://watch.ivan-b.com
      ```
-   - Transition `/yas-api/` proxy check (read-only, zero mutation of `sailingapp` state):
-     ```sh
-     curl -i -X OPTIONS --resolve ivan-b.com:443:<new-vm-ip> \
-       https://ivan-b.com/yas-api/user-store/users/0
-     ```
-     Expect `204` with `Access-Control-Allow-Origin: *` from `sailingapp-nginx`, plus a read-only `GET` (`get-yas-user` / `get-yas-routes` from `watch-cluster/bruno/YA-Sailing/`).
-4. **Provision Grafana dashboard, alerts, and Synthetic Monitoring**:
-   ```sh
-   ./observability/sync.sh
-   ```
-   Because prod pods already push metrics, `WfProxyMetricsSilent` stays green while `wf-proxy-health` probes `https://ivan-b.com/watch-api/health` on the old cluster (`404`). Let `WfProxyEndpointDown` fire once after 3 minutes as an intentional end-to-end `ntfy` delivery proof (`[FIRING]`, priority `4`).
-5. **Lower DNS TTL**: in Cloudflare DNS, confirm `ivan-b.com` is **DNS-only (grey cloud)** and **IPv4-only (`A` record only, no `AAAA`)** so real client IPs reach Traefik `ipStrategy.depth: 0` untouched. Lower `ivan-b.com` `A` TTL from `300s` to `60s` and wait at least 10 minutes. Leave `zitadel.ivan-b.com` (`A 49.13.47.129`) untouched.
-6. **Flip DNS**: change `ivan-b.com` `A` from `49.13.47.129` to `<new-vm-ip>` (keep grey cloud, TTL `60s`).
-7. **Immediate post-flip checks (first 30 minutes)**:
-   - Confirm `https://ivan-b.com/watch-api/health` resolves to `<new-vm-ip>` and returns `200 ok`.
-   - Confirm `WfProxyEndpointDown` clears and sends a silent `[RESOLVED]` (priority `2`) notification to `ntfy`.
+5. **Cut over `ivan-b.com/watch-api` on `watch-cluster` via ArgoCD**:
+   - In `watch-cluster` (`deploy/argo-watchface/overlays/hetzner/`), add an `ExternalName` `Service` pointing to `watch.ivan-b.com` (port `443`) and update `IngressRoute/watchface-api` (`Host('ivan-b.com') && PathPrefix('/watch-api')`) to forward over HTTPS (`scheme: https`, `passHostHeader: false`, optional `60/min` burst `20` Traefik `RateLimit` middleware) to that service. Leave the existing `watchface-*` Deployments and CronJob intact for the 7-day warm soak.
+   - Commit, push, and manually sync `Application/watchface` in ArgoCD.
+6. **Immediate post-cutover checks (first 30 minutes)**:
+   - Confirm `curl -i https://ivan-b.com/watch-api/health` returns `200 ok` (proxied to `watch.ivan-b.com`) and `curl "https://ivan-b.com/watch-api/v2/YAFace?did=cutover-check"` serves from `wf-proxy` (check `requestId` format `<8-hex>-<8-hex>`).
+   - Confirm `https://ivan-b.com/yas-api/` stays completely unaffected.
    - Watch live traffic on `wf-proxy Operations` (`$env="prod"`): steady 20 to 30 req/min, `5xx` near 0%, cache hit rates climbing, normal upstream error rates, zero unexpected `429` spikes.
-   - Confirm live `https://ivan-b.com/yas-api/` read check succeeds.
    - After 15 minutes, confirm the first `raw/dt=YYYY-MM-DD/*.ndjson.gz` files land in `ib.wf-proxy-events` and `./analytics/report.sh 02_uniq_devices_today` reads them cleanly.
 
 ---
 
 ## 4. 7-day warm soak and rollback
 
-Keep the old `watchface` pods running warm on `49.13.47.129` for **7 days** after DNS flip at EUR 0 extra cost (the 6-node cluster stays up for `sailingapp` and `zitadel.ivan-b.com`). This covers weekday and weekend FX traffic, multiple UTC-day `./analytics/compact.sh` + `./analytics/report.sh` cycles, and a full week of live watches.
+Keep the old `watchface` pods running warm on `49.13.47.129` for **7 days** after ArgoCD cutover at EUR 0 extra cost (the 6-node cluster stays up for `sailingapp` and `zitadel.ivan-b.com`). This covers weekday and weekend FX traffic, multiple UTC-day `./analytics/compact.sh` + `./analytics/report.sh` cycles, and a full week of live watches.
 
-### Hard rollback triggers (revert DNS immediately)
+### Hard rollback triggers (revert ArgoCD route immediately)
 
-1. Any `/yas-api/` regression breaking `sailingapp`.
-2. `WfProxyEndpointDown` or sustained `>5%` `5xx` for 5 minutes that is not resolved immediately.
-3. `WfProxyUpstreamAuthFailure` on Geoapify, Apple WeatherKit, or OpenWeather that cannot be rotated in under 5 minutes.
-4. Confirmed wire breakage on live `ya-watchface` or `ya-twf` watches.
+1. `WfProxyEndpointDown` or sustained `>5%` `5xx` for 5 minutes that is not resolved immediately.
+2. `WfProxyUpstreamAuthFailure` on Geoapify, Apple WeatherKit, or OpenWeather that cannot be rotated in under 5 minutes.
+3. Confirmed wire breakage on live `ya-watchface` or `ya-twf` watches.
 
-### Fix forward (do not revert DNS)
+### Fix forward (do not revert route)
 
 - S3 flush errors while the 11 to 16 hour in-memory retry buffer holds pending batches.
 - TwelveData circuit-breaker fallback to Frankfurter (`WfProxyFxFallbackActive`, `info`).
 - Single replica restart while the second replica serves traffic.
 
-### Rollback procedure (~60s propagation while TTL is `60s`)
+### Rollback procedure (instant via ArgoCD, no DNS propagation wait)
 
-1. In Cloudflare DNS, set `ivan-b.com` `A` back to `49.13.47.129` (grey cloud).
-2. Confirm `curl "https://ivan-b.com/watch-api/v2/YAFace?did=rollback-check"` serves from old `watch-cluster` and `/yas-api/` works directly on `49.13.47.129`.
+1. Revert the `IngressRoute/watchface-api` commit in `watch-cluster` (pointing it back to local `Service/watchface-api:8080`) and sync `Application/watchface` in ArgoCD.
+2. Confirm `curl "https://ivan-b.com/watch-api/v2/YAFace?did=rollback-check"` serves from old `watch-cluster`.
 3. Silence `WfProxyEndpointDown` in Grafana while investigating on the new VM.
-
-Once the 7-day soak passes cleanly, raise `ivan-b.com` `A` TTL back from `60s` to `300s`.
 
 ---
 
 ## 5. Post-soak retirement of old `watchface` workloads
 
-Make **zero git edits** to `watch-cluster` and **do not** delete or prune `Application/watchface` in ArgoCD (`PrunePropagationPolicy=foreground` risks deleting shared `Namespace/watchface` and `Certificate/watchface`).
+**Do not** delete or prune `Application/watchface` in ArgoCD (`PrunePropagationPolicy=foreground` risks deleting shared `Namespace/watchface`, `Certificate/watchface`, and the `/watch-api` reverse-proxy `IngressRoute`).
 
-Run these targeted `kubectl` commands against the old Hetzner cluster:
-
-```sh
-kubectl -n watchface scale deployment \
-  watchface-api watchface-dbsink watchface-exchange watchface-location watchface-weather \
-  --replicas=0
-kubectl -n watchface patch cronjob watchface-view-refresh -p '{"spec":{"suspend":true}}'
-kubectl -n watchface delete ingressroute watchface-api
-```
+After the 7-day soak passes cleanly, scale the legacy `watchface` workloads to zero in `watch-cluster` (via `deploy/argo-watchface/overlays/hetzner/kustomization.yaml` synced in ArgoCD, or targeted `kubectl`):
+- `Deployment/watchface-api`, `watchface-dbsink`, `watchface-exchange`, `watchface-location`, `watchface-weather` -> `replicas: 0`
+- `CronJob/watchface-view-refresh` -> `spec.suspend: true`
 
 **Must remain untouched** on the old cluster until `sailingapp` migrates and the 6-node cluster is decommissioned:
+- `IngressRoute/watchface-api` and its `ExternalName` `Service` (continuing to proxy legacy `ivan-b.com/watch-api` to `watch.ivan-b.com`)
 - `Namespace/watchface`
 - `Certificate/watchface` and `Secret/watchface-tls`
 - `IngressRoute/sailingapp` (in namespace `watchface`)
@@ -154,4 +140,8 @@ kubectl -n watchface delete ingressroute watchface-api
 - `Secret/watchface` (CNPG S3 backup credentials) and `Secret/pg-secret`
 - Kafka (`yas-msgs` topic used by `sailingapp-api`, `sailingapp-bot`, and `sailingapp-processor`)
 
-Verify the live `https://ivan-b.com/yas-api/` read check succeeds immediately after running the commands above. Once `sailingapp` eventually migrates off the old cluster, delete the single `/yas-api/` transition proxy manifest from `deploy/overlays/prod/`.
+Verify both `https://ivan-b.com/watch-api/health` (`200 ok`) and a live `https://ivan-b.com/yas-api/` read check succeed immediately after scaling the old workloads down.
+
+When `sailingapp` eventually migrates off the 6-node cluster and `ivan-b.com` DNS moves to the new VM:
+1. Add legacy `ivan-b.com/watch-api` routing (or redirect) on the new VM for un-updated watches.
+2. Remove the temporary `average: 600` / `burst: 100` `RateLimit` patch from `deploy/overlays/prod/` so `watch.ivan-b.com` returns to the base `60/min` (`burst: 20`) per-IP limit.
