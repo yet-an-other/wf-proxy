@@ -63,6 +63,9 @@ type Telemetry struct {
 	httpDuration      metric.Float64Histogram
 	httpInflight      metric.Int64UpDownCounter
 	rateLimitRejected metric.Int64Counter
+	sectionRequests   metric.Int64Counter
+	upstreamRequests  metric.Int64Counter
+	upstreamDuration  metric.Float64Histogram
 	s3Flushes         metric.Int64Counter
 	s3EventsDropped   metric.Int64Counter
 	s3PendingSource   atomic.Pointer[func() int64]
@@ -181,6 +184,15 @@ func (t *Telemetry) initInstruments(meter metric.Meter) error {
 	if t.rateLimitRejected, err = meter.Int64Counter("wf_proxy.rate_limit.rejected", metric.WithUnit("{request}")); err != nil {
 		return err
 	}
+	if t.sectionRequests, err = meter.Int64Counter("wf_proxy.section.requests", metric.WithUnit("{request}")); err != nil {
+		return err
+	}
+	if t.upstreamRequests, err = meter.Int64Counter("wf_proxy.upstream.requests", metric.WithUnit("{request}")); err != nil {
+		return err
+	}
+	if t.upstreamDuration, err = meter.Float64Histogram("wf_proxy.upstream.duration", metric.WithUnit("s")); err != nil {
+		return err
+	}
 	if t.s3Flushes, err = meter.Int64Counter("wf_proxy.s3.flushes", metric.WithUnit("{flush}")); err != nil {
 		return err
 	}
@@ -268,6 +280,27 @@ func (t *Telemetry) RecordRateLimitRejected(ctx context.Context, reason string) 
 		return
 	}
 	t.rateLimitRejected.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))
+}
+
+// RecordSectionRequest increments wf_proxy.section.requests for section and source.
+func (t *Telemetry) RecordSectionRequest(ctx context.Context, section, source string) {
+	if t == nil || t.sectionRequests == nil {
+		return
+	}
+	t.sectionRequests.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("section", section),
+		attribute.String("source", source),
+	))
+}
+
+// RecordUpstreamCall records wf_proxy.upstream.requests and wf_proxy.upstream.duration.
+func (t *Telemetry) RecordUpstreamCall(ctx context.Context, provider, outcome string, duration time.Duration) {
+	if t == nil || t.upstreamRequests == nil {
+		return
+	}
+	provAttr := attribute.String("provider", provider)
+	t.upstreamRequests.Add(ctx, 1, metric.WithAttributes(provAttr, attribute.String("outcome", outcome)))
+	t.upstreamDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(provAttr))
 }
 
 // RecordS3Flush increments wf_proxy.s3.flushes with status "ok" or "error".

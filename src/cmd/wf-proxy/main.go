@@ -14,6 +14,7 @@ import (
 	"github.com/yet-an-other/wf-proxy/internal/config"
 	"github.com/yet-an-other/wf-proxy/internal/events"
 	"github.com/yet-an-other/wf-proxy/internal/httpapi"
+	"github.com/yet-an-other/wf-proxy/internal/location"
 	"github.com/yet-an-other/wf-proxy/internal/ratelimit"
 	"github.com/yet-an-other/wf-proxy/internal/telemetry"
 )
@@ -50,6 +51,21 @@ func main() {
 	if !cfg.OTLPEnabled() {
 		logger.Warn("OTLP telemetry disabled", "env_var", "OTEL_EXPORTER_OTLP_ENDPOINT", "value", config.NoneSentinel)
 	}
+	if !cfg.GeoapifyEnabled() {
+		logger.Warn("Geoapify location provider disabled", "env_var", "GEOAPIFY_API_KEY", "value", config.NoneSentinel)
+	}
+
+	drainCtx, drainCancel := context.WithCancel(context.Background())
+	outboundClient := httpapi.NewOutboundClient(version)
+
+	locResolver := location.New(location.Config{
+		APIKey:   cfg.GeoapifyAPIKey,
+		Enabled:  cfg.GeoapifyEnabled(),
+		Client:   outboundClient,
+		DrainCtx: drainCtx,
+		Metrics:  tel,
+	})
+	tel.SetCacheEntriesSource("location", locResolver.Len)
 
 	var putter events.ObjectPutter
 	if cfg.S3Enabled() {
@@ -85,6 +101,7 @@ func main() {
 		Telemetry:   tel,
 		EventSink:   sink,
 		RateLimiter: limiter,
+		Location:    locResolver,
 	})
 
 	srv := &http.Server{
@@ -119,6 +136,7 @@ func main() {
 	case err := <-errCh:
 		if err != nil {
 			logger.Error("http server failed", "error", err)
+			drainCancel()
 			sinkCtx, sinkCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			sink.Shutdown(sinkCtx)
 			sinkCancel()
@@ -127,6 +145,7 @@ func main() {
 			telCancel()
 			os.Exit(1)
 		}
+		drainCancel()
 	case <-ctx.Done():
 		logger.Info("shutdown signal received, draining")
 		handler.SetReady(false)
@@ -134,6 +153,7 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 		err := srv.Shutdown(shutdownCtx)
 		cancel()
+		drainCancel()
 		if err != nil {
 			logger.Error("http server shutdown failed", "error", err)
 		}

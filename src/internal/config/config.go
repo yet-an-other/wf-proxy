@@ -18,6 +18,7 @@ type Config struct {
 	LogLevel           string
 	RefInterval        int
 	PodName            string
+	GeoapifyAPIKey     string
 	S3Bucket           string
 	AWSRegion          string
 	AWSAccessKeyID     string
@@ -39,6 +40,7 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		ListenAddr:         defaultIfEmpty(getenv("LISTEN_ADDR"), ":8080"),
 		LogLevel:           defaultIfEmpty(getenv("LOG_LEVEL"), "info"),
 		PodName:            strings.TrimSpace(getenv("POD_NAME")),
+		GeoapifyAPIKey:     strings.TrimSpace(getenv("GEOAPIFY_API_KEY")),
 		S3Bucket:           strings.TrimSpace(getenv("S3_BUCKET")),
 		AWSRegion:          defaultIfEmpty(getenv("AWS_REGION"), "eu-central-1"),
 		AWSAccessKeyID:     strings.TrimSpace(getenv("AWS_ACCESS_KEY_ID")),
@@ -70,6 +72,13 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("REF_INTERVAL must be a positive integer (got %q)", refRaw)
 	}
 	cfg.RefInterval = ref
+
+	if cfg.GeoapifyAPIKey == "" {
+		return Config{}, fmt.Errorf("GEOAPIFY_API_KEY is required (set to %q to disable outside prod)", NoneSentinel)
+	}
+	if cfg.GeoapifyAPIKey == NoneSentinel && cfg.Env == "prod" {
+		return Config{}, fmt.Errorf("GEOAPIFY_API_KEY=%q is not allowed when ENV=prod", NoneSentinel)
+	}
 
 	if cfg.S3Bucket == "" {
 		return Config{}, fmt.Errorf("S3_BUCKET is required (set to %q to disable outside prod)", NoneSentinel)
@@ -114,6 +123,11 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// GeoapifyEnabled reports whether Geoapify reverse geocoding is enabled.
+func (c Config) GeoapifyEnabled() bool {
+	return c.GeoapifyAPIKey != NoneSentinel
 }
 
 // S3Enabled reports whether S3 Watch Usage Event uploads are enabled.

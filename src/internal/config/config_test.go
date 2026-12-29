@@ -12,6 +12,7 @@ func envGetter(m map[string]string) func(string) string {
 
 func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
 	cfg, err := LoadFrom(envGetter(map[string]string{
+		"GEOAPIFY_API_KEY":            "none",
 		"S3_BUCKET":                   "none",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 	}))
@@ -33,6 +34,9 @@ func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
 	if cfg.AWSRegion != "eu-central-1" {
 		t.Errorf("AWSRegion = %q, want eu-central-1", cfg.AWSRegion)
 	}
+	if cfg.GeoapifyEnabled() {
+		t.Errorf("GeoapifyEnabled = true, want false")
+	}
 	if cfg.S3Enabled() {
 		t.Errorf("S3Enabled = true, want false")
 	}
@@ -46,6 +50,7 @@ func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
 		"LOG_LEVEL":                   "debug",
 		"REF_INTERVAL":                "30",
 		"POD_NAME":                    "wf-proxy-0",
+		"GEOAPIFY_API_KEY":            "none",
 		"S3_BUCKET":                   "none",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 	}))
@@ -63,6 +68,7 @@ func TestLoadFromValidProd(t *testing.T) {
 		"LISTEN_ADDR":                 ":9090",
 		"LOG_LEVEL":                   "warn",
 		"REF_INTERVAL":                "10",
+		"GEOAPIFY_API_KEY":            "geoapify-live-key",
 		"S3_BUCKET":                   "ib.wf-proxy-events",
 		"AWS_ACCESS_KEY_ID":           "AKIAEXAMPLE",
 		"AWS_SECRET_ACCESS_KEY":       "SECRETEXAMPLE",
@@ -71,6 +77,9 @@ func TestLoadFromValidProd(t *testing.T) {
 	}))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.GeoapifyEnabled() {
+		t.Errorf("GeoapifyEnabled = false, want true")
 	}
 	if !cfg.S3Enabled() {
 		t.Errorf("S3Enabled = false, want true")
@@ -90,14 +99,39 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		want string
 	}{
 		{
+			name: "missing GEOAPIFY_API_KEY",
+			env: map[string]string{
+				"S3_BUCKET":                   "none",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
+			want: "GEOAPIFY_API_KEY",
+		},
+		{
+			name: "GEOAPIFY_API_KEY none rejected in prod",
+			env: map[string]string{
+				"ENV":                         "prod",
+				"GEOAPIFY_API_KEY":            "none",
+				"S3_BUCKET":                   "ib.wf-proxy-events",
+				"AWS_ACCESS_KEY_ID":           "key",
+				"AWS_SECRET_ACCESS_KEY":       "secret",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "https://example.com/otlp",
+				"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
+			},
+			want: "GEOAPIFY_API_KEY",
+		},
+		{
 			name: "missing S3 bucket",
-			env:  map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "none"},
+			env: map[string]string{
+				"GEOAPIFY_API_KEY":            "none",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
+			},
 			want: "S3_BUCKET",
 		},
 		{
 			name: "S3 none rejected in prod",
 			env: map[string]string{
 				"ENV":                         "prod",
+				"GEOAPIFY_API_KEY":            "geo-key",
 				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "https://example.com/otlp",
 				"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
@@ -107,6 +141,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		{
 			name: "missing AWS_ACCESS_KEY_ID when S3 enabled",
 			env: map[string]string{
+				"GEOAPIFY_API_KEY":            "none",
 				"S3_BUCKET":                   "ib.wf-proxy-events",
 				"AWS_SECRET_ACCESS_KEY":       "secret",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
@@ -116,6 +151,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		{
 			name: "missing AWS_SECRET_ACCESS_KEY when S3 enabled",
 			env: map[string]string{
+				"GEOAPIFY_API_KEY":            "none",
 				"S3_BUCKET":                   "ib.wf-proxy-events",
 				"AWS_ACCESS_KEY_ID":           "key",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
@@ -125,6 +161,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		{
 			name: "invalid S3_ENDPOINT URL",
 			env: map[string]string{
+				"GEOAPIFY_API_KEY":            "none",
 				"S3_BUCKET":                   "ib.wf-proxy-events",
 				"AWS_ACCESS_KEY_ID":           "key",
 				"AWS_SECRET_ACCESS_KEY":       "secret",
@@ -135,18 +172,26 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		},
 		{
 			name: "missing OTLP endpoint",
-			env:  map[string]string{"S3_BUCKET": "none"},
+			env: map[string]string{
+				"GEOAPIFY_API_KEY": "none",
+				"S3_BUCKET":        "none",
+			},
 			want: "OTEL_EXPORTER_OTLP_ENDPOINT",
 		},
 		{
 			name: "blank OTLP endpoint",
-			env:  map[string]string{"S3_BUCKET": "none", "OTEL_EXPORTER_OTLP_ENDPOINT": "   "},
+			env: map[string]string{
+				"GEOAPIFY_API_KEY":            "none",
+				"S3_BUCKET":                   "none",
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "   ",
+			},
 			want: "OTEL_EXPORTER_OTLP_ENDPOINT",
 		},
 		{
 			name: "none rejected in prod",
 			env: map[string]string{
 				"ENV":                         "prod",
+				"GEOAPIFY_API_KEY":            "geo-key",
 				"S3_BUCKET":                   "ib.wf-proxy-events",
 				"AWS_ACCESS_KEY_ID":           "key",
 				"AWS_SECRET_ACCESS_KEY":       "secret",
@@ -157,6 +202,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		{
 			name: "invalid OTLP endpoint URL",
 			env: map[string]string{
+				"GEOAPIFY_API_KEY":            "none",
 				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "not-a-url",
 				"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
@@ -166,6 +212,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		{
 			name: "missing OTLP headers when enabled",
 			env: map[string]string{
+				"GEOAPIFY_API_KEY":            "none",
 				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "https://example.com/otlp",
 			},
@@ -175,6 +222,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "invalid ENV",
 			env: map[string]string{
 				"ENV":                         "dev",
+				"GEOAPIFY_API_KEY":            "none",
 				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},
@@ -184,6 +232,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "invalid LOG_LEVEL",
 			env: map[string]string{
 				"LOG_LEVEL":                   "error",
+				"GEOAPIFY_API_KEY":            "none",
 				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},
@@ -193,6 +242,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "zero REF_INTERVAL",
 			env: map[string]string{
 				"REF_INTERVAL":                "0",
+				"GEOAPIFY_API_KEY":            "none",
 				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},
@@ -202,6 +252,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "negative REF_INTERVAL",
 			env: map[string]string{
 				"REF_INTERVAL":                "-5",
+				"GEOAPIFY_API_KEY":            "none",
 				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},
@@ -211,6 +262,7 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "non-integer REF_INTERVAL",
 			env: map[string]string{
 				"REF_INTERVAL":                "15m",
+				"GEOAPIFY_API_KEY":            "none",
 				"S3_BUCKET":                   "none",
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
 			},

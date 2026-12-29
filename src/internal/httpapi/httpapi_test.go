@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -13,15 +14,40 @@ import (
 	"time"
 
 	"github.com/yet-an-other/wf-proxy/internal/events"
+	"github.com/yet-an-other/wf-proxy/internal/location"
 )
 
 var requestIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{8}$`)
+
+type stubLocationResolver struct{}
+
+func (stubLocationResolver) Resolve(_ context.Context, _, _ float64) location.Result {
+	city := "Berlin, Germany"
+	return location.Result{
+		Location: location.Location{
+			DisplayName:  &city,
+			LocalityName: "Berlin",
+			CountryName:  "Germany",
+			CountryCode:  "DEU",
+		},
+		Source: events.SourceRemote,
+	}
+}
 
 func newTestHandler(t *testing.T) *Handler {
 	t.Helper()
 	return New(Config{
 		Version: "test-1.0",
 		Logger:  slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+}
+
+func newTestHandlerWithLocation(t *testing.T) *Handler {
+	t.Helper()
+	return New(Config{
+		Version:  "test-1.0",
+		Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		Location: stubLocationResolver{},
 	})
 }
 
@@ -38,35 +64,6 @@ func assertNoForbiddenHeaders(t *testing.T, h http.Header) {
 	}
 }
 
-func assertStubErrorStatus(t *testing.T, raw map[string]any, section string) {
-	t.Helper()
-	sec, ok := raw[section].(map[string]any)
-	if !ok {
-		t.Fatalf("%s: expected object, got %T", section, raw[section])
-	}
-	status, ok := sec["status"].(map[string]any)
-	if !ok {
-		t.Fatalf("%s.status: expected object, got %T", section, sec["status"])
-	}
-	wantKeys := map[string]bool{
-		"statusCode":       true,
-		"errorDescription": true,
-		"errorCode":        true,
-	}
-	if len(status) != len(wantKeys) {
-		t.Errorf("%s.status: got keys %v, want %v (stale/cacheAgeSeconds must be omitted)", section, status, wantKeys)
-	}
-	if status["statusCode"] != float64(-1) {
-		t.Errorf("%s.status.statusCode = %#v, want -1", section, status["statusCode"])
-	}
-	if status["errorDescription"] != "Not Implemented" {
-		t.Errorf("%s.status.errorDescription = %#v, want %q", section, status["errorDescription"], "Not Implemented")
-	}
-	if status["errorCode"] != float64(501) {
-		t.Errorf("%s.status.errorCode = %#v, want 501", section, status["errorCode"])
-	}
-}
-
 func TestYAFaceStubAliases(t *testing.T) {
 	h := newTestHandler(t)
 	paths := []string{
@@ -80,7 +77,7 @@ func TestYAFaceStubAliases(t *testing.T) {
 	var prevID string
 	for _, p := range paths {
 		t.Run(p, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, p+"?did=test-device&lat=52.52&lon=13.405&wp=OpenWeather&bc=USD&tc=EUR", nil)
+			req := httptest.NewRequest(http.MethodGet, p+"?did=test-device", nil)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 
@@ -151,7 +148,7 @@ func TestYAFaceStubAliases(t *testing.T) {
 			if _, leaked := loc["requestId"]; leaked {
 				t.Errorf("location leaked requestId")
 			}
-			assertStubErrorStatus(t, root, "location")
+			assertSectionStatus(t, root, "location", 0, 0, true)
 
 			// Weather: explicit nulls and zeros, no leaked requestId.
 			weather := root["weather"].(map[string]any)
@@ -180,7 +177,7 @@ func TestYAFaceStubAliases(t *testing.T) {
 			if _, leaked := weather["requestId"]; leaked {
 				t.Errorf("weather leaked requestId")
 			}
-			assertStubErrorStatus(t, root, "weather")
+			assertSectionStatus(t, root, "weather", 0, 0, true)
 
 			// Exchange: 0 (never null), no leaked requestId or remoteSource.
 			exch := root["exchange"].(map[string]any)
@@ -196,7 +193,7 @@ func TestYAFaceStubAliases(t *testing.T) {
 			if _, leaked := exch["remoteSource"]; leaked {
 				t.Errorf("exchange leaked remoteSource")
 			}
-			assertStubErrorStatus(t, root, "exchange")
+			assertSectionStatus(t, root, "exchange", 0, 0, true)
 		})
 	}
 }

@@ -76,6 +76,7 @@ func TestEventEmissionScopeAndPanicAfterValidation(t *testing.T) {
 		RefInterval: 15,
 		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		EventSink:   sink,
+		Location:    stubLocationResolver{},
 	})
 
 	// Skipped endpoints / statuses: 400, 404, 405, health probes.
@@ -139,8 +140,11 @@ func TestEventEmissionScopeAndPanicAfterValidation(t *testing.T) {
 	if ev0["weather_provider_requested"] != "DarkSky" || ev0["base_currency"] != "USD" || ev0["target_currency"] != "EUR" {
 		t.Errorf("unexpected wp/currency fields: %v", ev0)
 	}
-	if ev0["location_source"] != "error" || ev0["weather_source"] != "error" || ev0["exchange_source"] != "error" {
-		t.Errorf("unexpected source fields on stub: %v", ev0)
+	if ev0["location_source"] != "remote" || ev0["weather_source"] != "error" || ev0["exchange_source"] != "error" {
+		t.Errorf("unexpected source fields on event: %v", ev0)
+	}
+	if ev0["location_display_name"] != "Berlin, Germany" || ev0["locality_name"] != "Berlin" || ev0["country_name"] != "Germany" || ev0["country_code"] != "DEU" {
+		t.Errorf("unexpected location fields on event: %v", ev0)
 	}
 
 	ev1 := evs[1]

@@ -170,17 +170,18 @@ func TestYAFaceLatLonValidationAndSkip(t *testing.T) {
 		})
 	}
 
-	// Boundary coordinates are valid and trigger location stub (501) while omitted wp skips weather (0).
-	rec, root := getYAFace(t, h, "/watch-api/v2/YAFace?did=d1&lat=-90&lon=180")
+	// Boundary coordinates are valid and trigger location while omitted wp skips weather (0).
+	hWithLoc := newTestHandlerWithLocation(t)
+	rec, root := getYAFace(t, hWithLoc, "/watch-api/v2/YAFace?did=d1&lat=-90&lon=180")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
 	}
-	assertSectionStatus(t, root, "location", -1, http.StatusNotImplemented, false)
+	assertSectionStatus(t, root, "location", 1, 0, true)
 	assertSectionStatus(t, root, "weather", 0, 0, true)
 }
 
 func TestYAFaceWeatherProviderDispatch(t *testing.T) {
-	h := newTestHandler(t)
+	h := newTestHandlerWithLocation(t)
 
 	for _, wp := range []string{"OpenWeather", "openweather", "AppleDarkSky", "appledarksky", "DarkSky", "DARKSKY"} {
 		t.Run("valid_"+wp, func(t *testing.T) {
@@ -188,7 +189,7 @@ func TestYAFaceWeatherProviderDispatch(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
 			}
-			assertSectionStatus(t, root, "location", -1, http.StatusNotImplemented, false)
+			assertSectionStatus(t, root, "location", 1, 0, true)
 			assertSectionStatus(t, root, "weather", -1, http.StatusNotImplemented, false)
 		})
 	}
@@ -198,7 +199,7 @@ func TestYAFaceWeatherProviderDispatch(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
 		}
-		assertSectionStatus(t, root, "location", -1, http.StatusNotImplemented, false)
+		assertSectionStatus(t, root, "location", 1, 0, true)
 		assertSectionStatus(t, root, "weather", 0, 0, true)
 	})
 
@@ -207,7 +208,7 @@ func TestYAFaceWeatherProviderDispatch(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
 		}
-		assertSectionStatus(t, root, "location", -1, http.StatusNotImplemented, false)
+		assertSectionStatus(t, root, "location", 1, 0, true)
 		assertSectionStatus(t, root, "weather", -1, http.StatusBadRequest, false)
 	})
 }
@@ -251,31 +252,25 @@ func TestYAFaceCurrencyDispatch(t *testing.T) {
 	}
 
 	t.Run("valid_pair_requests_exchange", func(t *testing.T) {
+		// Exchange is the only requested upstream and is still a 501 stub -> 503 all-requested-failed.
 		rec, root := getYAFace(t, h, "/watch-api/v2/YAFace?did=d1&BC=%20usd%20&tc=eur")
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200", rec.Code)
-		}
-		assertSectionStatus(t, root, "exchange", -1, http.StatusNotImplemented, false)
+		assertErrorResponse(t, rec, root, http.StatusServiceUnavailable, "Server Error: temporarily unable to process request")
 	})
 }
 
 func TestYAFaceIgnoredAndDuplicateParams(t *testing.T) {
-	h := newTestHandler(t)
+	h := newTestHandlerWithLocation(t)
 
+	// Without coords, only exchange is requested (501 stub) -> 503.
 	rec, root := getYAFace(t, h, "/watch-api/v2/YAFace?DID=first&did=second&apiToken=secret&wapikey=other&unknown=1&an=twf&dn=fenix7&av=1.2&fw=10.0&ciqv=4.2&WP=DarkSky&wp=BadProvider&BC=USD&bc=BAD&TC=EUR&tc=BAD")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
-	}
-	assertSectionStatus(t, root, "location", 0, 0, true)
-	assertSectionStatus(t, root, "weather", 0, 0, true)
-	assertSectionStatus(t, root, "exchange", -1, http.StatusNotImplemented, false)
+	assertErrorResponse(t, rec, root, http.StatusServiceUnavailable, "Server Error: temporarily unable to process request")
 
-	// Confirm duplicate WP/BC/TC pick first value even when coords are present.
+	// Confirm duplicate WP/BC/TC pick first value even when coords are present (location succeeds -> 200).
 	rec2, root2 := getYAFace(t, h, "/watch-api/v2/YAFace?did=d1&LAT=52.5&lat=999&LON=13.4&lon=999&WP=DarkSky&wp=Bad&BC=USD&bc=BAD&TC=EUR&tc=BAD")
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body = %s", rec2.Code, rec2.Body.String())
 	}
-	assertSectionStatus(t, root2, "location", -1, http.StatusNotImplemented, false)
+	assertSectionStatus(t, root2, "location", 1, 0, true)
 	assertSectionStatus(t, root2, "weather", -1, http.StatusNotImplemented, false)
 	assertSectionStatus(t, root2, "exchange", -1, http.StatusNotImplemented, false)
 }

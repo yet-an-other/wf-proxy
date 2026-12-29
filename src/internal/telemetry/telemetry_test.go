@@ -34,6 +34,8 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 	tel.RecordHTTPRequest(context.Background(), "/watch-api/v2/YAFace", "200", 150*time.Millisecond)
 	tel.IncHTTPInflight(context.Background(), -1)
 	tel.RecordRateLimitRejected(context.Background(), "missing_device_id")
+	tel.RecordSectionRequest(context.Background(), "location", "remote")
+	tel.RecordUpstreamCall(context.Background(), "Geoapify", "ok", 120*time.Millisecond)
 	tel.SetS3PendingEventsSource(func() int64 { return 42 })
 	tel.SetCacheEntriesSource("rate_limit", func() int64 { return 7 })
 	tel.RecordS3Flush(context.Background(), "ok")
@@ -70,6 +72,9 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 		"wf_proxy.http.request.duration",
 		"wf_proxy.http.inflight",
 		"wf_proxy.rate_limit.rejected",
+		"wf_proxy.section.requests",
+		"wf_proxy.upstream.requests",
+		"wf_proxy.upstream.duration",
 		"wf_proxy.cache.entries",
 		"wf_proxy.s3.flushes",
 		"wf_proxy.s3.events_dropped",
@@ -90,6 +95,14 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 	}
 	if !reflect.DeepEqual(hist.DataPoints[0].Bounds, HTTPDurationBuckets) {
 		t.Errorf("histogram bounds = %v, want %v", hist.DataPoints[0].Bounds, HTTPDurationBuckets)
+	}
+
+	upHist, ok := found["wf_proxy.upstream.duration"].Data.(metricdata.Histogram[float64])
+	if !ok || len(upHist.DataPoints) != 1 {
+		t.Fatalf("unexpected upstream histogram data: %#v", found["wf_proxy.upstream.duration"].Data)
+	}
+	if !reflect.DeepEqual(upHist.DataPoints[0].Bounds, UpstreamDurationBuckets) {
+		t.Errorf("upstream histogram bounds = %v, want %v", upHist.DataPoints[0].Bounds, UpstreamDurationBuckets)
 	}
 
 	rej, ok := found["wf_proxy.rate_limit.rejected"].Data.(metricdata.Sum[int64])
