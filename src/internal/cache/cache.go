@@ -40,6 +40,7 @@ type Result[V any] struct {
 type entry[V any] struct {
 	value     V
 	fetchedAt time.Time
+	freshTTL  time.Duration
 }
 
 type sfResult[V any] struct {
@@ -100,6 +101,15 @@ func (c *Cache[V]) Len() int64 {
 // detached singleflight fetch bounded by UpstreamTimeout, and falls back to
 // a stale entry within StaleTTL when the upstream fetch fails.
 func (c *Cache[V]) GetOrFetch(ctx context.Context, key string, fetch func(context.Context) (V, error)) (Result[V], error) {
+	return c.GetOrFetchTTL(ctx, key, func(fetchCtx context.Context) (V, time.Duration, error) {
+		v, err := fetch(fetchCtx)
+		return v, 0, err
+	})
+}
+
+// GetOrFetchTTL behaves like GetOrFetch, allowing fetch to return a positive
+// fresh TTL cap shorter than the cache's default FreshTTL.
+func (c *Cache[V]) GetOrFetchTTL(ctx context.Context, key string, fetch func(context.Context) (V, time.Duration, error)) (Result[V], error) {
 	if v, ok := c.getFresh(key); ok {
 		return Result[V]{Value: v, Source: SourceCache}, nil
 	}
@@ -116,13 +126,18 @@ func (c *Cache[V]) GetOrFetch(ctx context.Context, key string, fetch func(contex
 		fetchCtx, cancel := context.WithTimeout(c.drainCtx, c.upstreamTimeout)
 		defer cancel()
 
-		v, err := fetch(fetchCtx)
+		v, ttlCap, err := fetch(fetchCtx)
 		if err != nil {
 			return nil, err
 		}
 
+		freshTTL := c.freshTTL
+		if ttlCap > 0 && ttlCap < freshTTL {
+			freshTTL = ttlCap
+		}
+
 		c.mu.Lock()
-		c.lru.Add(key, entry[V]{value: v, fetchedAt: c.now()})
+		c.lru.Add(key, entry[V]{value: v, fetchedAt: c.now(), freshTTL: freshTTL})
 		c.mu.Unlock()
 		return sfResult[V]{value: v}, nil
 	})
@@ -171,7 +186,7 @@ func (c *Cache[V]) getFresh(key string) (V, bool) {
 		var zero V
 		return zero, false
 	}
-	if c.now().Sub(ent.fetchedAt) <= c.freshTTL {
+	if c.now().Sub(ent.fetchedAt) <= ent.freshTTL {
 		return ent.value, true
 	}
 	var zero V

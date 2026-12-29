@@ -56,6 +56,11 @@ func main() {
 	if !cfg.GeoapifyEnabled() {
 		logger.Warn("Geoapify location provider disabled", "env_var", "GEOAPIFY_API_KEY", "value", config.NoneSentinel)
 	}
+	if !cfg.AppleWeatherKitEnabled() {
+		logger.Warn("Apple WeatherKit weather provider disabled", "env_var", "APPLE_WEATHERKIT_TOKEN", "value", config.NoneSentinel)
+	} else {
+		cfg.LogWeatherKitTokenExpiry(logger, time.Now())
+	}
 	if !cfg.OpenWeatherEnabled() {
 		logger.Warn("OpenWeather weather provider disabled", "env_var", "OPENWEATHER_API_KEY", "value", config.NoneSentinel)
 	}
@@ -76,11 +81,13 @@ func main() {
 	tel.SetCacheEntriesSource("location", locResolver.Len)
 
 	weatherResolver := weather.New(weather.Config{
-		OpenWeatherAPIKey:  cfg.OpenWeatherAPIKey,
-		OpenWeatherEnabled: cfg.OpenWeatherEnabled(),
-		Client:             outboundClient,
-		DrainCtx:           drainCtx,
-		Metrics:            tel,
+		OpenWeatherAPIKey:      cfg.OpenWeatherAPIKey,
+		OpenWeatherEnabled:     cfg.OpenWeatherEnabled(),
+		AppleWeatherKitToken:   cfg.AppleWeatherKitToken,
+		AppleWeatherKitEnabled: cfg.AppleWeatherKitEnabled(),
+		Client:                 outboundClient,
+		DrainCtx:               drainCtx,
+		Metrics:                tel,
 	})
 	tel.SetCacheEntriesSource("weather", weatherResolver.Len)
 

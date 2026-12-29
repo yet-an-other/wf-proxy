@@ -230,17 +230,19 @@ func TestTimezoneFallbackToUTC(t *testing.T) {
 	}
 }
 
-func TestDisabledProviderAndAppleStub(t *testing.T) {
+func TestDisabledProviders(t *testing.T) {
 	res := New(Config{
-		OpenWeatherAPIKey:  "none",
-		OpenWeatherEnabled: false,
+		OpenWeatherAPIKey:      "none",
+		OpenWeatherEnabled:     false,
+		AppleWeatherKitToken:   "none",
+		AppleWeatherKitEnabled: false,
 	})
 	r1 := res.Resolve(context.Background(), ProviderOpenWeather, 48.2, 16.3)
 	if r1.Source != "error" || r1.ErrorCode != http.StatusInternalServerError {
 		t.Errorf("disabled OpenWeather = %+v, want error 500", r1)
 	}
 	r2 := res.Resolve(context.Background(), ProviderAppleDarkSky, 48.2, 16.3)
-	if r2.Source != "error" || r2.ErrorCode != http.StatusNotImplemented {
-		t.Errorf("AppleDarkSky stub = %+v, want error 501", r2)
+	if r2.Source != "error" || r2.ErrorCode != http.StatusInternalServerError {
+		t.Errorf("disabled AppleDarkSky = %+v, want error 500", r2)
 	}
 }

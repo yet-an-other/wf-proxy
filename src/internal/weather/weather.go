@@ -20,14 +20,15 @@ import (
 )
 
 const (
-	ProviderOpenWeather       = "OpenWeather"
-	ProviderAppleDarkSky      = "AppleDarkSky"
-	DefaultOpenWeatherBaseURL = "https://api.openweathermap.org"
-	FreshTTL                  = 15 * time.Minute
-	StaleTTL                  = 60 * time.Minute
-	MaxEntries                = 20_000
-	UpstreamTimeout           = 5 * time.Second
-	maxBodyBytes              = 2 << 20
+	ProviderOpenWeather           = "OpenWeather"
+	ProviderAppleDarkSky          = "AppleDarkSky"
+	DefaultOpenWeatherBaseURL     = "https://api.openweathermap.org"
+	DefaultAppleWeatherKitBaseURL = "https://weatherkit.apple.com"
+	FreshTTL                      = 15 * time.Minute
+	StaleTTL                      = 60 * time.Minute
+	MaxEntries                    = 20_000
+	UpstreamTimeout               = 5 * time.Second
+	maxBodyBytes                  = 2 << 20
 )
 
 var embeddedTZFinder = sync.OnceValues(func() (tzf.F, error) {
@@ -64,18 +65,21 @@ type UpstreamMetrics interface {
 
 // Config configures a weather Resolver.
 type Config struct {
-	OpenWeatherAPIKey  string
-	OpenWeatherEnabled bool
-	OpenWeatherBaseURL string
-	Client             *http.Client
-	DrainCtx           context.Context
-	Now                func() time.Time
-	Metrics            UpstreamMetrics
-	MaxEntries         int
-	FreshTTL           time.Duration
-	StaleTTL           time.Duration
-	UpstreamTimeout    time.Duration
-	TimezoneLookup     func(lon, lat float64) string
+	OpenWeatherAPIKey      string
+	OpenWeatherEnabled     bool
+	OpenWeatherBaseURL     string
+	AppleWeatherKitToken   string
+	AppleWeatherKitEnabled bool
+	AppleWeatherKitBaseURL string
+	Client                 *http.Client
+	DrainCtx               context.Context
+	Now                    func() time.Time
+	Metrics                UpstreamMetrics
+	MaxEntries             int
+	FreshTTL               time.Duration
+	StaleTTL               time.Duration
+	UpstreamTimeout        time.Duration
+	TimezoneLookup         func(lon, lat float64) string
 }
 
 // Resolver resolves weather for coordinates using a shared spatial cache.
@@ -83,7 +87,11 @@ type Resolver struct {
 	openWeatherAPIKey  string
 	openWeatherEnabled bool
 	openWeatherBaseURL string
+	appleToken         string
+	appleEnabled       bool
+	appleBaseURL       string
 	client             *http.Client
+	now                func() time.Time
 	metrics            UpstreamMetrics
 	tzLookup           func(lon, lat float64) string
 	cache              *cache.Cache[Weather]
@@ -116,9 +124,17 @@ func New(cfg Config) *Resolver {
 	if owBase == "" {
 		owBase = DefaultOpenWeatherBaseURL
 	}
+	appleBase := strings.TrimRight(cfg.AppleWeatherKitBaseURL, "/")
+	if appleBase == "" {
+		appleBase = DefaultAppleWeatherKitBaseURL
+	}
 	client := cfg.Client
 	if client == nil {
 		client = http.DefaultClient
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	maxEntries := cfg.MaxEntries
 	if maxEntries <= 0 {
@@ -145,7 +161,11 @@ func New(cfg Config) *Resolver {
 		openWeatherAPIKey:  cfg.OpenWeatherAPIKey,
 		openWeatherEnabled: cfg.OpenWeatherEnabled && cfg.OpenWeatherAPIKey != "" && cfg.OpenWeatherAPIKey != "none",
 		openWeatherBaseURL: owBase,
+		appleToken:         cfg.AppleWeatherKitToken,
+		appleEnabled:       cfg.AppleWeatherKitEnabled && cfg.AppleWeatherKitToken != "" && cfg.AppleWeatherKitToken != "none",
+		appleBaseURL:       appleBase,
 		client:             client,
+		now:                nowFn,
 		metrics:            cfg.Metrics,
 		tzLookup:           tzLookup,
 		cache: cache.New[Weather](cache.Config{
@@ -154,7 +174,7 @@ func New(cfg Config) *Resolver {
 			StaleTTL:        staleTTL,
 			UpstreamTimeout: timeout,
 			DrainCtx:        cfg.DrainCtx,
-			Now:             cfg.Now,
+			Now:             nowFn,
 		}),
 	}
 }
@@ -167,8 +187,8 @@ func (r *Resolver) Len() int64 {
 // Resolve fetches weather for (provider, lat, lon) using raw-coord IANA timezone
 // and 0.05° rounded spatial caching.
 func (r *Resolver) Resolve(ctx context.Context, provider string, lat, lon float64) Result {
-	switch provider {
-	case ProviderOpenWeather:
+	switch strings.ToLower(provider) {
+	case "openweather":
 		if !r.openWeatherEnabled {
 			return Result{
 				Source:      "error",
@@ -177,12 +197,15 @@ func (r *Resolver) Resolve(ctx context.Context, provider string, lat, lon float6
 			}
 		}
 		return r.resolveOpenWeather(ctx, lat, lon)
-	case ProviderAppleDarkSky:
-		return Result{
-			Source:      "error",
-			ErrorCode:   http.StatusNotImplemented,
-			ErrorReason: "Not Implemented",
+	case "appledarksky", "darksky":
+		if !r.appleEnabled {
+			return Result{
+				Source:      "error",
+				ErrorCode:   http.StatusInternalServerError,
+				ErrorReason: "weather provider disabled",
+			}
 		}
+		return r.resolveAppleWeatherKit(ctx, lat, lon)
 	default:
 		return Result{
 			Source:      "error",
@@ -193,7 +216,7 @@ func (r *Resolver) Resolve(ctx context.Context, provider string, lat, lon float6
 }
 
 func (r *Resolver) resolveOpenWeather(ctx context.Context, lat, lon float64) Result {
-	tz := r.lookupTimezone(lon, lat)
+	tz, _ := r.lookupTimezone(lon, lat)
 	latStr := formatCoord(lat)
 	lonStr := formatCoord(lon)
 	key := ProviderOpenWeather + "|" + latStr + "," + lonStr + "|" + tz
@@ -201,6 +224,10 @@ func (r *Resolver) resolveOpenWeather(ctx context.Context, lat, lon float64) Res
 	res, err := r.cache.GetOrFetch(ctx, key, func(fetchCtx context.Context) (Weather, error) {
 		return r.fetchOpenWeather(fetchCtx, latStr, lonStr)
 	})
+	return toWeatherResult(res, err)
+}
+
+func toWeatherResult(res cache.Result[Weather], err error) Result {
 	if err != nil {
 		code, reason := classifyError(err)
 		return Result{
@@ -283,18 +310,18 @@ func (r *Resolver) recordUpstream(ctx context.Context, provider, outcome string,
 	}
 }
 
-func (r *Resolver) lookupTimezone(lon, lat float64) string {
+func (r *Resolver) lookupTimezone(lon, lat float64) (string, bool) {
 	tz := strings.TrimSpace(r.tzLookup(lon, lat))
 	if tz == "" {
-		return "UTC"
+		return "UTC", false
 	}
-	return tz
+	return tz, true
 }
 
 func defaultTimezoneLookup(lon, lat float64) string {
 	finder, err := embeddedTZFinder()
 	if err != nil {
-		return "UTC"
+		return ""
 	}
 	// tzf.F.GetTimezoneName takes longitude first, latitude second.
 	return finder.GetTimezoneName(lon, lat)

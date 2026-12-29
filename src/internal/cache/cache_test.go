@@ -239,3 +239,59 @@ func TestCacheLRUEvictionAt50kCap(t *testing.T) {
 		t.Fatalf("expected k-1 to be evicted and refetched, got fetched=%v res=%+v err=%v", k1Fetched, res, err)
 	}
 }
+
+func TestCachePerEntryFreshTTLCap(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	c := New[string](Config{
+		MaxEntries: 10,
+		FreshTTL:   15 * time.Minute,
+		StaleTTL:   60 * time.Minute,
+		Now:        func() time.Time { return now },
+	})
+
+	var calls int
+	// Entry capped at 5m (< 15m default).
+	res, err := c.GetOrFetchTTL(context.Background(), "short", func(context.Context) (string, time.Duration, error) {
+		calls++
+		return fmt.Sprintf("v%d", calls), 5 * time.Minute, nil
+	})
+	if err != nil || res.Source != SourceRemote || res.Value != "v1" {
+		t.Fatalf("initial fetch got %+v err=%v", res, err)
+	}
+
+	// At 5m, still fresh.
+	now = now.Add(5 * time.Minute)
+	res, err = c.GetOrFetchTTL(context.Background(), "short", func(context.Context) (string, time.Duration, error) {
+		calls++
+		return "unexpected", 5 * time.Minute, nil
+	})
+	if err != nil || res.Source != SourceCache || res.Value != "v1" || calls != 1 {
+		t.Fatalf("at 5m got %+v calls=%d err=%v, want cache", res, calls, err)
+	}
+
+	// At 5m+1s, fresh TTL expired -> failing upstream falls back to stale within 60m StaleTTL.
+	now = now.Add(time.Second)
+	upErr := errors.New("upstream 503")
+	res, err = c.GetOrFetchTTL(context.Background(), "short", func(context.Context) (string, time.Duration, error) {
+		calls++
+		return "", 0, upErr
+	})
+	if err != nil || res.Source != SourceStale || res.Value != "v1" || !errors.Is(res.StaleErr, upErr) {
+		t.Fatalf("at 5m+1s got %+v err=%v, want stale v1", res, err)
+	}
+
+	// Entry with ttlCap > FreshTTL (30m) is still capped at FreshTTL (15m).
+	res, err = c.GetOrFetchTTL(context.Background(), "long", func(context.Context) (string, time.Duration, error) {
+		return "long1", 30 * time.Minute, nil
+	})
+	if err != nil || res.Source != SourceRemote {
+		t.Fatalf("long fetch got %+v err=%v", res, err)
+	}
+	now = now.Add(15*time.Minute + time.Second)
+	res, err = c.GetOrFetchTTL(context.Background(), "long", func(context.Context) (string, time.Duration, error) {
+		return "long2", 30 * time.Minute, nil
+	})
+	if err != nil || res.Source != SourceRemote || res.Value != "long2" {
+		t.Fatalf("past 15m got %+v err=%v, want remote long2", res, err)
+	}
+}

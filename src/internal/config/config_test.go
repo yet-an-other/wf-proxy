@@ -1,11 +1,25 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"maps"
 	"strings"
 	"testing"
+	"time"
 )
+
+func makeTestJWT(payload string) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","typ":"JWT"}`))
+	body := base64.RawURLEncoding.EncodeToString([]byte(payload))
+	sig := base64.RawURLEncoding.EncodeToString([]byte("sig"))
+	return hdr + "." + body + "." + sig
+}
+
+var validTestWeatherKitJWT = makeTestJWT(fmt.Sprintf(`{"exp":%d}`, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC).Unix()))
 
 func envGetter(m map[string]string) func(string) string {
 	return func(k string) string { return m[k] }
@@ -14,6 +28,7 @@ func envGetter(m map[string]string) func(string) string {
 func validLocalEnv(overrides map[string]string) map[string]string {
 	m := map[string]string{
 		"GEOAPIFY_API_KEY":            "none",
+		"APPLE_WEATHERKIT_TOKEN":      "none",
 		"OPENWEATHER_API_KEY":         "none",
 		"TWELVEDATA_API_KEY":          "none",
 		"S3_BUCKET":                   "none",
@@ -30,6 +45,7 @@ func validProdEnv(overrides map[string]string) map[string]string {
 		"LOG_LEVEL":                   "warn",
 		"REF_INTERVAL":                "10",
 		"GEOAPIFY_API_KEY":            "geoapify-live-key",
+		"APPLE_WEATHERKIT_TOKEN":      validTestWeatherKitJWT,
 		"OPENWEATHER_API_KEY":         "openweather-live-key",
 		"TWELVEDATA_API_KEY":          "twelvedata-live-key",
 		"S3_BUCKET":                   "ib.wf-proxy-events",
@@ -64,6 +80,9 @@ func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
 	}
 	if cfg.GeoapifyEnabled() {
 		t.Errorf("GeoapifyEnabled = true, want false")
+	}
+	if cfg.AppleWeatherKitEnabled() {
+		t.Errorf("AppleWeatherKitEnabled = true, want false")
 	}
 	if cfg.OpenWeatherEnabled() {
 		t.Errorf("OpenWeatherEnabled = true, want false")
@@ -101,6 +120,12 @@ func TestLoadFromValidProd(t *testing.T) {
 	if !cfg.GeoapifyEnabled() {
 		t.Errorf("GeoapifyEnabled = false, want true")
 	}
+	if !cfg.AppleWeatherKitEnabled() {
+		t.Errorf("AppleWeatherKitEnabled = false, want true")
+	}
+	if wantExp := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC); !cfg.AppleWeatherKitExp.Equal(wantExp) {
+		t.Errorf("AppleWeatherKitExp = %v, want %v", cfg.AppleWeatherKitExp, wantExp)
+	}
 	if !cfg.OpenWeatherEnabled() {
 		t.Errorf("OpenWeatherEnabled = false, want true")
 	}
@@ -133,6 +158,46 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			name: "GEOAPIFY_API_KEY none rejected in prod",
 			env:  validProdEnv(map[string]string{"GEOAPIFY_API_KEY": "none"}),
 			want: "GEOAPIFY_API_KEY",
+		},
+		{
+			name: "missing APPLE_WEATHERKIT_TOKEN",
+			env:  validLocalEnv(map[string]string{"APPLE_WEATHERKIT_TOKEN": ""}),
+			want: "APPLE_WEATHERKIT_TOKEN",
+		},
+		{
+			name: "APPLE_WEATHERKIT_TOKEN none rejected in prod",
+			env:  validProdEnv(map[string]string{"APPLE_WEATHERKIT_TOKEN": "none"}),
+			want: "APPLE_WEATHERKIT_TOKEN",
+		},
+		{
+			name: "APPLE_WEATHERKIT_TOKEN not 3 segments",
+			env:  validLocalEnv(map[string]string{"APPLE_WEATHERKIT_TOKEN": "not-a-jwt"}),
+			want: "invalid JWT format",
+		},
+		{
+			name: "APPLE_WEATHERKIT_TOKEN invalid base64url payload",
+			env:  validLocalEnv(map[string]string{"APPLE_WEATHERKIT_TOKEN": "eyJhbGciOiJFUzI1NiJ9.!!!invalid!!!.c2ln"}),
+			want: "invalid JWT payload encoding",
+		},
+		{
+			name: "APPLE_WEATHERKIT_TOKEN invalid JSON payload",
+			env:  validLocalEnv(map[string]string{"APPLE_WEATHERKIT_TOKEN": makeTestJWT("not-json")}),
+			want: "invalid JWT payload JSON",
+		},
+		{
+			name: "APPLE_WEATHERKIT_TOKEN missing exp claim",
+			env:  validLocalEnv(map[string]string{"APPLE_WEATHERKIT_TOKEN": makeTestJWT(`{"sub":"weatherkit"}`)}),
+			want: "missing valid numeric exp",
+		},
+		{
+			name: "APPLE_WEATHERKIT_TOKEN non-numeric exp claim",
+			env:  validLocalEnv(map[string]string{"APPLE_WEATHERKIT_TOKEN": makeTestJWT(`{"exp":"2030-01-01"}`)}),
+			want: "invalid JWT payload JSON",
+		},
+		{
+			name: "APPLE_WEATHERKIT_TOKEN zero exp claim",
+			env:  validLocalEnv(map[string]string{"APPLE_WEATHERKIT_TOKEN": makeTestJWT(`{"exp":0}`)}),
+			want: "missing valid numeric exp",
 		},
 		{
 			name: "missing OPENWEATHER_API_KEY",
@@ -255,6 +320,59 @@ func TestLoadFromValidationErrors(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error %q does not contain %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestWeatherKitTokenExpiryLogging(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name      string
+		exp       time.Time
+		wantLevel string
+	}{
+		{
+			name:      "valid token >30d logs INFO",
+			exp:       now.Add(60 * 24 * time.Hour),
+			wantLevel: "INFO",
+		},
+		{
+			name:      "expiring within 30d logs WARN",
+			exp:       now.Add(15 * 24 * time.Hour),
+			wantLevel: "WARN",
+		},
+		{
+			name:      "already expired does not crash and logs ERROR",
+			exp:       now.Add(-24 * time.Hour),
+			wantLevel: "ERROR",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tok := makeTestJWT(fmt.Sprintf(`{"exp":%d}`, tc.exp.Unix()))
+			cfg, err := LoadFrom(envGetter(validLocalEnv(map[string]string{
+				"APPLE_WEATHERKIT_TOKEN": tok,
+			})))
+			if err != nil {
+				t.Fatalf("LoadFrom unexpected error: %v", err)
+			}
+
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+			cfg.LogWeatherKitTokenExpiry(logger, now)
+
+			var rec map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
+				t.Fatalf("unmarshal log line failed: %v (raw=%q)", err, buf.String())
+			}
+			if rec["level"] != tc.wantLevel {
+				t.Errorf("log level = %v, want %q (raw=%q)", rec["level"], tc.wantLevel, buf.String())
+			}
+			if rec["exp"] != tc.exp.UTC().Format(time.RFC3339) {
+				t.Errorf("log exp = %v, want %q", rec["exp"], tc.exp.UTC().Format(time.RFC3339))
 			}
 		})
 	}
