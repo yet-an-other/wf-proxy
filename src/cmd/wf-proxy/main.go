@@ -100,6 +100,7 @@ func main() {
 	})
 	tel.SetCacheEntriesSource("exchange", exchangeResolver.PositiveLen)
 	tel.SetCacheEntriesSource("exchange_negative", exchangeResolver.NegativeLen)
+	tel.SetFXCircuitBreakerSource(exchange.ProviderTwelveData, exchangeResolver.CircuitBreakerOpen)
 
 	var putter events.ObjectPutter
 	if cfg.S3Enabled() {

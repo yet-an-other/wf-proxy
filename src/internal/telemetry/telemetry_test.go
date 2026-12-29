@@ -38,6 +38,8 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 	tel.RecordUpstreamCall(context.Background(), "Geoapify", "ok", 120*time.Millisecond)
 	tel.SetS3PendingEventsSource(func() int64 { return 42 })
 	tel.SetCacheEntriesSource("rate_limit", func() int64 { return 7 })
+	breakerOpen := int64(1)
+	tel.SetFXCircuitBreakerSource("TwelveData", func() int64 { return breakerOpen })
 	tel.RecordS3Flush(context.Background(), "ok")
 	tel.RecordS3EventsDropped(context.Background(), "channel_full", 2)
 
@@ -75,6 +77,7 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 		"wf_proxy.section.requests",
 		"wf_proxy.upstream.requests",
 		"wf_proxy.upstream.duration",
+		"wf_proxy.fx.circuit_breaker.open",
 		"wf_proxy.cache.entries",
 		"wf_proxy.s3.flushes",
 		"wf_proxy.s3.events_dropped",
@@ -125,6 +128,30 @@ func TestNewManualReaderResourceAndMetrics(t *testing.T) {
 	cacheAttr, ok := cacheEntries.DataPoints[0].Attributes.Value("cache")
 	if !ok || cacheAttr.AsString() != "rate_limit" {
 		t.Errorf("cache attr = %v, want rate_limit", cacheAttr)
+	}
+	fxBreaker, ok := found["wf_proxy.fx.circuit_breaker.open"].Data.(metricdata.Gauge[int64])
+	if !ok || len(fxBreaker.DataPoints) != 1 || fxBreaker.DataPoints[0].Value != 1 {
+		t.Fatalf("unexpected fx.circuit_breaker.open data: %#v", found["wf_proxy.fx.circuit_breaker.open"].Data)
+	}
+	provAttr, ok := fxBreaker.DataPoints[0].Attributes.Value("provider")
+	if !ok || provAttr.AsString() != "TwelveData" {
+		t.Errorf("provider attr = %v, want TwelveData", provAttr)
+	}
+
+	breakerOpen = 0
+	var rm2 metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm2); err != nil {
+		t.Fatalf("second Collect failed: %v", err)
+	}
+	for _, sm := range rm2.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "wf_proxy.fx.circuit_breaker.open" {
+				g := m.Data.(metricdata.Gauge[int64])
+				if len(g.DataPoints) != 1 || g.DataPoints[0].Value != 0 {
+					t.Errorf("fx.circuit_breaker.open after close = %#v, want 0", g.DataPoints)
+				}
+			}
+		}
 	}
 	flushes, ok := found["wf_proxy.s3.flushes"].Data.(metricdata.Sum[int64])
 	if !ok || len(flushes.DataPoints) != 1 || flushes.DataPoints[0].Value != 1 {

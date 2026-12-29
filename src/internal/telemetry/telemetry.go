@@ -71,6 +71,7 @@ type Telemetry struct {
 	s3PendingSource   atomic.Pointer[func() int64]
 	cacheMu           sync.RWMutex
 	cacheSources      map[string]func() int64
+	fxBreakerSources  map[string]func() int64
 }
 
 // New initializes Service Telemetry (metrics and operational logs only, no traces).
@@ -207,6 +208,10 @@ func (t *Telemetry) initInstruments(meter metric.Meter) error {
 	if err != nil {
 		return err
 	}
+	fxBreakerGauge, err := meter.Int64ObservableGauge("wf_proxy.fx.circuit_breaker.open")
+	if err != nil {
+		return err
+	}
 
 	startTime := float64(time.Now().UnixNano()) / 1e9
 	startGauge, err := meter.Float64ObservableGauge("wf_proxy_process_start_time_seconds", metric.WithUnit("s"))
@@ -247,12 +252,19 @@ func (t *Telemetry) initInstruments(meter metric.Meter) error {
 		for name, fn := range t.cacheSources {
 			sources = append(sources, namedSource{name: name, fn: fn})
 		}
+		breakerSources := make([]namedSource, 0, len(t.fxBreakerSources))
+		for name, fn := range t.fxBreakerSources {
+			breakerSources = append(breakerSources, namedSource{name: name, fn: fn})
+		}
 		t.cacheMu.RUnlock()
 		for _, s := range sources {
 			o.ObserveInt64(cacheEntriesGauge, s.fn(), metric.WithAttributes(attribute.String("cache", s.name)))
 		}
+		for _, s := range breakerSources {
+			o.ObserveInt64(fxBreakerGauge, s.fn(), metric.WithAttributes(attribute.String("provider", s.name)))
+		}
 		return nil
-	}, startGauge, allocGauge, sysGauge, goroutinesGauge, s3PendingGauge, cacheEntriesGauge)
+	}, startGauge, allocGauge, sysGauge, goroutinesGauge, s3PendingGauge, cacheEntriesGauge, fxBreakerGauge)
 	return err
 }
 
@@ -346,6 +358,23 @@ func (t *Telemetry) SetCacheEntriesSource(cache string, fn func() int64) {
 		t.cacheSources = make(map[string]func() int64)
 	}
 	t.cacheSources[cache] = fn
+}
+
+// SetFXCircuitBreakerSource registers the callback reported by wf_proxy.fx.circuit_breaker.open{provider=<name>}.
+func (t *Telemetry) SetFXCircuitBreakerSource(provider string, fn func() int64) {
+	if t == nil {
+		return
+	}
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	if fn == nil {
+		delete(t.fxBreakerSources, provider)
+		return
+	}
+	if t.fxBreakerSources == nil {
+		t.fxBreakerSources = make(map[string]func() int64)
+	}
+	t.fxBreakerSources[provider] = fn
 }
 
 // Shutdown flushes and shuts down OTel MeterProvider and LoggerProvider.
