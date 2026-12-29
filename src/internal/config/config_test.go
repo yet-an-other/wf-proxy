@@ -2,6 +2,7 @@ package config
 
 import (
 	"log/slog"
+	"maps"
 	"strings"
 	"testing"
 )
@@ -10,12 +11,39 @@ func envGetter(m map[string]string) func(string) string {
 	return func(k string) string { return m[k] }
 }
 
-func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
-	cfg, err := LoadFrom(envGetter(map[string]string{
+func validLocalEnv(overrides map[string]string) map[string]string {
+	m := map[string]string{
 		"GEOAPIFY_API_KEY":            "none",
+		"OPENWEATHER_API_KEY":         "none",
+		"TWELVEDATA_API_KEY":          "none",
 		"S3_BUCKET":                   "none",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-	}))
+	}
+	maps.Copy(m, overrides)
+	return m
+}
+
+func validProdEnv(overrides map[string]string) map[string]string {
+	m := map[string]string{
+		"ENV":                         "prod",
+		"LISTEN_ADDR":                 ":9090",
+		"LOG_LEVEL":                   "warn",
+		"REF_INTERVAL":                "10",
+		"GEOAPIFY_API_KEY":            "geoapify-live-key",
+		"OPENWEATHER_API_KEY":         "openweather-live-key",
+		"TWELVEDATA_API_KEY":          "twelvedata-live-key",
+		"S3_BUCKET":                   "ib.wf-proxy-events",
+		"AWS_ACCESS_KEY_ID":           "AKIAEXAMPLE",
+		"AWS_SECRET_ACCESS_KEY":       "SECRETEXAMPLE",
+		"OTEL_EXPORTER_OTLP_ENDPOINT": "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp",
+		"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
+	}
+	maps.Copy(m, overrides)
+	return m
+}
+
+func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
+	cfg, err := LoadFrom(envGetter(validLocalEnv(nil)))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -37,6 +65,12 @@ func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
 	if cfg.GeoapifyEnabled() {
 		t.Errorf("GeoapifyEnabled = true, want false")
 	}
+	if cfg.OpenWeatherEnabled() {
+		t.Errorf("OpenWeatherEnabled = true, want false")
+	}
+	if cfg.TwelveDataEnabled() {
+		t.Errorf("TwelveDataEnabled = true, want false")
+	}
 	if cfg.S3Enabled() {
 		t.Errorf("S3Enabled = true, want false")
 	}
@@ -45,15 +79,12 @@ func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
 	}
 
 	// "none" is also allowed in staging.
-	cfg, err = LoadFrom(envGetter(map[string]string{
-		"ENV":                         "staging",
-		"LOG_LEVEL":                   "debug",
-		"REF_INTERVAL":                "30",
-		"POD_NAME":                    "wf-proxy-0",
-		"GEOAPIFY_API_KEY":            "none",
-		"S3_BUCKET":                   "none",
-		"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-	}))
+	cfg, err = LoadFrom(envGetter(validLocalEnv(map[string]string{
+		"ENV":          "staging",
+		"LOG_LEVEL":    "debug",
+		"REF_INTERVAL": "30",
+		"POD_NAME":     "wf-proxy-0",
+	})))
 	if err != nil {
 		t.Fatalf("staging none unexpected error: %v", err)
 	}
@@ -63,23 +94,18 @@ func TestLoadFromDefaultsAndNoneSentinel(t *testing.T) {
 }
 
 func TestLoadFromValidProd(t *testing.T) {
-	cfg, err := LoadFrom(envGetter(map[string]string{
-		"ENV":                         "prod",
-		"LISTEN_ADDR":                 ":9090",
-		"LOG_LEVEL":                   "warn",
-		"REF_INTERVAL":                "10",
-		"GEOAPIFY_API_KEY":            "geoapify-live-key",
-		"S3_BUCKET":                   "ib.wf-proxy-events",
-		"AWS_ACCESS_KEY_ID":           "AKIAEXAMPLE",
-		"AWS_SECRET_ACCESS_KEY":       "SECRETEXAMPLE",
-		"OTEL_EXPORTER_OTLP_ENDPOINT": "https://otlp-gateway-prod-eu-west-2.grafana.net/otlp",
-		"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
-	}))
+	cfg, err := LoadFrom(envGetter(validProdEnv(nil)))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !cfg.GeoapifyEnabled() {
 		t.Errorf("GeoapifyEnabled = false, want true")
+	}
+	if !cfg.OpenWeatherEnabled() {
+		t.Errorf("OpenWeatherEnabled = false, want true")
+	}
+	if !cfg.TwelveDataEnabled() {
+		t.Errorf("TwelveDataEnabled = false, want true")
 	}
 	if !cfg.S3Enabled() {
 		t.Errorf("S3Enabled = false, want true")
@@ -100,172 +126,123 @@ func TestLoadFromValidationErrors(t *testing.T) {
 	}{
 		{
 			name: "missing GEOAPIFY_API_KEY",
-			env: map[string]string{
-				"S3_BUCKET":                   "none",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env:  validLocalEnv(map[string]string{"GEOAPIFY_API_KEY": ""}),
 			want: "GEOAPIFY_API_KEY",
 		},
 		{
 			name: "GEOAPIFY_API_KEY none rejected in prod",
-			env: map[string]string{
-				"ENV":                         "prod",
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "ib.wf-proxy-events",
-				"AWS_ACCESS_KEY_ID":           "key",
-				"AWS_SECRET_ACCESS_KEY":       "secret",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "https://example.com/otlp",
-				"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
-			},
+			env:  validProdEnv(map[string]string{"GEOAPIFY_API_KEY": "none"}),
 			want: "GEOAPIFY_API_KEY",
 		},
 		{
+			name: "missing OPENWEATHER_API_KEY",
+			env:  validLocalEnv(map[string]string{"OPENWEATHER_API_KEY": ""}),
+			want: "OPENWEATHER_API_KEY",
+		},
+		{
+			name: "OPENWEATHER_API_KEY none rejected in prod",
+			env:  validProdEnv(map[string]string{"OPENWEATHER_API_KEY": "none"}),
+			want: "OPENWEATHER_API_KEY",
+		},
+		{
+			name: "missing TWELVEDATA_API_KEY",
+			env:  validLocalEnv(map[string]string{"TWELVEDATA_API_KEY": ""}),
+			want: "TWELVEDATA_API_KEY",
+		},
+		{
+			name: "TWELVEDATA_API_KEY none rejected in prod",
+			env:  validProdEnv(map[string]string{"TWELVEDATA_API_KEY": "none"}),
+			want: "TWELVEDATA_API_KEY",
+		},
+		{
 			name: "missing S3 bucket",
-			env: map[string]string{
-				"GEOAPIFY_API_KEY":            "none",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env:  validLocalEnv(map[string]string{"S3_BUCKET": ""}),
 			want: "S3_BUCKET",
 		},
 		{
 			name: "S3 none rejected in prod",
-			env: map[string]string{
-				"ENV":                         "prod",
-				"GEOAPIFY_API_KEY":            "geo-key",
-				"S3_BUCKET":                   "none",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "https://example.com/otlp",
-				"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
-			},
+			env:  validProdEnv(map[string]string{"S3_BUCKET": "none"}),
 			want: "S3_BUCKET",
 		},
 		{
 			name: "missing AWS_ACCESS_KEY_ID when S3 enabled",
-			env: map[string]string{
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "ib.wf-proxy-events",
-				"AWS_SECRET_ACCESS_KEY":       "secret",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env: validLocalEnv(map[string]string{
+				"S3_BUCKET":             "ib.wf-proxy-events",
+				"AWS_SECRET_ACCESS_KEY": "secret",
+			}),
 			want: "AWS_ACCESS_KEY_ID",
 		},
 		{
 			name: "missing AWS_SECRET_ACCESS_KEY when S3 enabled",
-			env: map[string]string{
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "ib.wf-proxy-events",
-				"AWS_ACCESS_KEY_ID":           "key",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env: validLocalEnv(map[string]string{
+				"S3_BUCKET":         "ib.wf-proxy-events",
+				"AWS_ACCESS_KEY_ID": "key",
+			}),
 			want: "AWS_SECRET_ACCESS_KEY",
 		},
 		{
 			name: "invalid S3_ENDPOINT URL",
-			env: map[string]string{
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "ib.wf-proxy-events",
-				"AWS_ACCESS_KEY_ID":           "key",
-				"AWS_SECRET_ACCESS_KEY":       "secret",
-				"S3_ENDPOINT":                 "not-a-url",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env: validLocalEnv(map[string]string{
+				"S3_BUCKET":             "ib.wf-proxy-events",
+				"AWS_ACCESS_KEY_ID":     "key",
+				"AWS_SECRET_ACCESS_KEY": "secret",
+				"S3_ENDPOINT":           "not-a-url",
+			}),
 			want: "S3_ENDPOINT",
 		},
 		{
 			name: "missing OTLP endpoint",
-			env: map[string]string{
-				"GEOAPIFY_API_KEY": "none",
-				"S3_BUCKET":        "none",
-			},
+			env:  validLocalEnv(map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": ""}),
 			want: "OTEL_EXPORTER_OTLP_ENDPOINT",
 		},
 		{
 			name: "blank OTLP endpoint",
-			env: map[string]string{
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "none",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "   ",
-			},
+			env:  validLocalEnv(map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "   "}),
 			want: "OTEL_EXPORTER_OTLP_ENDPOINT",
 		},
 		{
 			name: "none rejected in prod",
-			env: map[string]string{
-				"ENV":                         "prod",
-				"GEOAPIFY_API_KEY":            "geo-key",
-				"S3_BUCKET":                   "ib.wf-proxy-events",
-				"AWS_ACCESS_KEY_ID":           "key",
-				"AWS_SECRET_ACCESS_KEY":       "secret",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env:  validProdEnv(map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "none"}),
 			want: "ENV=prod",
 		},
 		{
 			name: "invalid OTLP endpoint URL",
-			env: map[string]string{
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "none",
+			env: validLocalEnv(map[string]string{
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "not-a-url",
 				"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20abc",
-			},
+			}),
 			want: "valid http(s) URL",
 		},
 		{
 			name: "missing OTLP headers when enabled",
-			env: map[string]string{
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "none",
+			env: validLocalEnv(map[string]string{
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "https://example.com/otlp",
-			},
+			}),
 			want: "OTEL_EXPORTER_OTLP_HEADERS",
 		},
 		{
 			name: "invalid ENV",
-			env: map[string]string{
-				"ENV":                         "dev",
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "none",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env:  validLocalEnv(map[string]string{"ENV": "dev"}),
 			want: "ENV",
 		},
 		{
 			name: "invalid LOG_LEVEL",
-			env: map[string]string{
-				"LOG_LEVEL":                   "error",
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "none",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env:  validLocalEnv(map[string]string{"LOG_LEVEL": "error"}),
 			want: "LOG_LEVEL",
 		},
 		{
 			name: "zero REF_INTERVAL",
-			env: map[string]string{
-				"REF_INTERVAL":                "0",
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "none",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env:  validLocalEnv(map[string]string{"REF_INTERVAL": "0"}),
 			want: "REF_INTERVAL",
 		},
 		{
 			name: "negative REF_INTERVAL",
-			env: map[string]string{
-				"REF_INTERVAL":                "-5",
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "none",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env:  validLocalEnv(map[string]string{"REF_INTERVAL": "-5"}),
 			want: "REF_INTERVAL",
 		},
 		{
 			name: "non-integer REF_INTERVAL",
-			env: map[string]string{
-				"REF_INTERVAL":                "15m",
-				"GEOAPIFY_API_KEY":            "none",
-				"S3_BUCKET":                   "none",
-				"OTEL_EXPORTER_OTLP_ENDPOINT": "none",
-			},
+			env:  validLocalEnv(map[string]string{"REF_INTERVAL": "15m"}),
 			want: "REF_INTERVAL",
 		},
 	}

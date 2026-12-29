@@ -19,6 +19,8 @@ type Config struct {
 	RefInterval        int
 	PodName            string
 	GeoapifyAPIKey     string
+	OpenWeatherAPIKey  string
+	TwelveDataAPIKey   string
 	S3Bucket           string
 	AWSRegion          string
 	AWSAccessKeyID     string
@@ -41,6 +43,8 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		LogLevel:           defaultIfEmpty(getenv("LOG_LEVEL"), "info"),
 		PodName:            strings.TrimSpace(getenv("POD_NAME")),
 		GeoapifyAPIKey:     strings.TrimSpace(getenv("GEOAPIFY_API_KEY")),
+		OpenWeatherAPIKey:  strings.TrimSpace(getenv("OPENWEATHER_API_KEY")),
+		TwelveDataAPIKey:   strings.TrimSpace(getenv("TWELVEDATA_API_KEY")),
 		S3Bucket:           strings.TrimSpace(getenv("S3_BUCKET")),
 		AWSRegion:          defaultIfEmpty(getenv("AWS_REGION"), "eu-central-1"),
 		AWSAccessKeyID:     strings.TrimSpace(getenv("AWS_ACCESS_KEY_ID")),
@@ -73,11 +77,14 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 	}
 	cfg.RefInterval = ref
 
-	if cfg.GeoapifyAPIKey == "" {
-		return Config{}, fmt.Errorf("GEOAPIFY_API_KEY is required (set to %q to disable outside prod)", NoneSentinel)
+	if err := validateAPIKey("GEOAPIFY_API_KEY", cfg.GeoapifyAPIKey, cfg.Env); err != nil {
+		return Config{}, err
 	}
-	if cfg.GeoapifyAPIKey == NoneSentinel && cfg.Env == "prod" {
-		return Config{}, fmt.Errorf("GEOAPIFY_API_KEY=%q is not allowed when ENV=prod", NoneSentinel)
+	if err := validateAPIKey("OPENWEATHER_API_KEY", cfg.OpenWeatherAPIKey, cfg.Env); err != nil {
+		return Config{}, err
+	}
+	if err := validateAPIKey("TWELVEDATA_API_KEY", cfg.TwelveDataAPIKey, cfg.Env); err != nil {
+		return Config{}, err
 	}
 
 	if cfg.S3Bucket == "" {
@@ -130,6 +137,16 @@ func (c Config) GeoapifyEnabled() bool {
 	return c.GeoapifyAPIKey != NoneSentinel
 }
 
+// OpenWeatherEnabled reports whether OpenWeatherMap weather lookup is enabled.
+func (c Config) OpenWeatherEnabled() bool {
+	return c.OpenWeatherAPIKey != NoneSentinel
+}
+
+// TwelveDataEnabled reports whether TwelveData FX lookup is enabled.
+func (c Config) TwelveDataEnabled() bool {
+	return c.TwelveDataAPIKey != NoneSentinel
+}
+
 // S3Enabled reports whether S3 Watch Usage Event uploads are enabled.
 func (c Config) S3Enabled() bool {
 	return c.S3Bucket != NoneSentinel
@@ -150,6 +167,16 @@ func (c Config) SlogLevel() slog.Level {
 	default:
 		return slog.LevelInfo
 	}
+}
+
+func validateAPIKey(name, val, env string) error {
+	if val == "" {
+		return fmt.Errorf("%s is required (set to %q to disable outside prod)", name, NoneSentinel)
+	}
+	if val == NoneSentinel && env == "prod" {
+		return fmt.Errorf("%s=%q is not allowed when ENV=prod", name, NoneSentinel)
+	}
+	return nil
 }
 
 func defaultIfEmpty(val, fallback string) string {

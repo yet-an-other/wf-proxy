@@ -13,10 +13,12 @@ import (
 
 	"github.com/yet-an-other/wf-proxy/internal/config"
 	"github.com/yet-an-other/wf-proxy/internal/events"
+	"github.com/yet-an-other/wf-proxy/internal/exchange"
 	"github.com/yet-an-other/wf-proxy/internal/httpapi"
 	"github.com/yet-an-other/wf-proxy/internal/location"
 	"github.com/yet-an-other/wf-proxy/internal/ratelimit"
 	"github.com/yet-an-other/wf-proxy/internal/telemetry"
+	"github.com/yet-an-other/wf-proxy/internal/weather"
 )
 
 var version = "dev"
@@ -54,6 +56,12 @@ func main() {
 	if !cfg.GeoapifyEnabled() {
 		logger.Warn("Geoapify location provider disabled", "env_var", "GEOAPIFY_API_KEY", "value", config.NoneSentinel)
 	}
+	if !cfg.OpenWeatherEnabled() {
+		logger.Warn("OpenWeather weather provider disabled", "env_var", "OPENWEATHER_API_KEY", "value", config.NoneSentinel)
+	}
+	if !cfg.TwelveDataEnabled() {
+		logger.Warn("TwelveData exchange provider disabled", "env_var", "TWELVEDATA_API_KEY", "value", config.NoneSentinel)
+	}
 
 	drainCtx, drainCancel := context.WithCancel(context.Background())
 	outboundClient := httpapi.NewOutboundClient(version)
@@ -66,6 +74,25 @@ func main() {
 		Metrics:  tel,
 	})
 	tel.SetCacheEntriesSource("location", locResolver.Len)
+
+	weatherResolver := weather.New(weather.Config{
+		OpenWeatherAPIKey:  cfg.OpenWeatherAPIKey,
+		OpenWeatherEnabled: cfg.OpenWeatherEnabled(),
+		Client:             outboundClient,
+		DrainCtx:           drainCtx,
+		Metrics:            tel,
+	})
+	tel.SetCacheEntriesSource("weather", weatherResolver.Len)
+
+	exchangeResolver := exchange.New(exchange.Config{
+		TwelveDataAPIKey:  cfg.TwelveDataAPIKey,
+		TwelveDataEnabled: cfg.TwelveDataEnabled(),
+		Client:            outboundClient,
+		DrainCtx:          drainCtx,
+		Metrics:           tel,
+	})
+	tel.SetCacheEntriesSource("exchange", exchangeResolver.PositiveLen)
+	tel.SetCacheEntriesSource("exchange_negative", exchangeResolver.NegativeLen)
 
 	var putter events.ObjectPutter
 	if cfg.S3Enabled() {
@@ -102,6 +129,8 @@ func main() {
 		EventSink:   sink,
 		RateLimiter: limiter,
 		Location:    locResolver,
+		Weather:     weatherResolver,
+		Exchange:    exchangeResolver,
 	})
 
 	srv := &http.Server{

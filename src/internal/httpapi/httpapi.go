@@ -11,13 +11,16 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/yet-an-other/wf-proxy/internal/events"
+	"github.com/yet-an-other/wf-proxy/internal/exchange"
 	"github.com/yet-an-other/wf-proxy/internal/location"
 	"github.com/yet-an-other/wf-proxy/internal/ratelimit"
 	"github.com/yet-an-other/wf-proxy/internal/telemetry"
+	"github.com/yet-an-other/wf-proxy/internal/weather"
 )
 
 const (
@@ -30,6 +33,16 @@ const (
 // LocationResolver resolves coordinates to a Location.
 type LocationResolver interface {
 	Resolve(ctx context.Context, lat, lon float64) location.Result
+}
+
+// WeatherResolver resolves coordinates and provider name to Weather.
+type WeatherResolver interface {
+	Resolve(ctx context.Context, provider string, lat, lon float64) weather.Result
+}
+
+// ExchangeResolver resolves currency pairs to an Exchange rate.
+type ExchangeResolver interface {
+	Resolve(ctx context.Context, base, target string) exchange.Result
 }
 
 // WatchResponse is the top-level JSON envelope for GET /watch-api/v2/YAFace.
@@ -104,6 +117,8 @@ type Config struct {
 	EventSink   *events.Sink
 	RateLimiter *ratelimit.Limiter
 	Location    LocationResolver
+	Weather     WeatherResolver
+	Exchange    ExchangeResolver
 }
 
 // Handler serves watchface and health endpoints with panic recovery and structured logs.
@@ -116,6 +131,8 @@ type Handler struct {
 	eventSink    *events.Sink
 	rateLimiter  *ratelimit.Limiter
 	location     LocationResolver
+	weather      WeatherResolver
+	exchange     ExchangeResolver
 	ready        atomic.Bool
 	seq          atomic.Uint64
 	handleYAFace func(w http.ResponseWriter, r *http.Request, requestID string, start time.Time, ev **events.WatchUsageEvent)
@@ -149,6 +166,8 @@ func New(cfg Config) *Handler {
 		eventSink:   cfg.EventSink,
 		rateLimiter: cfg.RateLimiter,
 		location:    cfg.Location,
+		weather:     cfg.Weather,
+		exchange:    cfg.Exchange,
 	}
 	h.ready.Store(true)
 	h.handleYAFace = h.serveYAFace
@@ -338,54 +357,88 @@ func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID 
 
 	var (
 		locSection         LocationSection
-		weatherStatus      RequestStatus
-		exchangeStatus     RequestStatus
+		weatherSection     WeatherSection
+		exchangeSection    ExchangeSection
 		requestedUpstreams int
 		succeededUpstreams int
+	)
+
+	var (
+		wg          sync.WaitGroup
+		locRes      location.Result
+		hasLocRes   bool
+		weatherRes  weather.Result
+		hasWeathRes bool
+		exchRes     exchange.Result
+		hasExchRes  bool
 	)
 
 	if q.hasCoords {
 		requestedUpstreams++
 		if h.location != nil {
-			res := h.location.Resolve(reqCtx, q.lat, q.lon)
-			ev.LocationSource = res.Source
-			switch res.Source {
+			hasLocRes = true
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				locRes = h.location.Resolve(reqCtx, q.lat, q.lon)
+			}()
+		}
+
+		if q.weatherErr == "" && q.weatherProvider != "" {
+			requestedUpstreams++
+			if h.weather != nil {
+				hasWeathRes = true
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					weatherRes = h.weather.Resolve(reqCtx, q.weatherProvider, q.lat, q.lon)
+				}()
+			}
+		}
+	}
+
+	if q.exchangeErr == "" && q.hasExchange {
+		requestedUpstreams++
+		if h.exchange != nil {
+			hasExchRes = true
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				exchRes = h.exchange.Resolve(reqCtx, q.baseCurrency, q.targetCurrency)
+			}()
+		}
+	}
+
+	wg.Wait()
+
+	if q.hasCoords {
+		if hasLocRes {
+			ev.LocationSource = locRes.Source
+			switch locRes.Source {
 			case events.SourceCache, events.SourceRemote, events.SourceStale:
 				succeededUpstreams++
-				status := RequestStatus{StatusCode: 1}
-				if res.Source == events.SourceStale {
-					desc := "stale cache: " + res.ErrorReason
-					ageSec := int(res.CacheAge / time.Second)
-					if ageSec < 0 {
-						ageSec = 0
-					}
-					status.ErrorDescription = &desc
-					status.ErrorCode = res.ErrorCode
-					status.Stale = true
-					status.CacheAgeSeconds = &ageSec
-				}
 				locSection = LocationSection{
-					CityName:     res.Location.DisplayName,
-					LocalityName: res.Location.LocalityName,
-					CountryName:  res.Location.CountryName,
-					CountryCode:  res.Location.CountryCode,
-					Status:       status,
+					CityName:     locRes.Location.DisplayName,
+					LocalityName: locRes.Location.LocalityName,
+					CountryName:  locRes.Location.CountryName,
+					CountryCode:  locRes.Location.CountryCode,
+					Status:       sectionSuccessStatus(locRes.Source, locRes.CacheAge, locRes.ErrorCode, locRes.ErrorReason),
 				}
-				applyLocationEvent(ev, res.Location)
+				applyLocationEvent(ev, locRes.Location)
 			default:
 				ev.LocationSource = events.SourceError
-				desc := res.ErrorReason
+				desc := locRes.ErrorReason
 				locSection = LocationSection{
 					Status: RequestStatus{
 						StatusCode:       -1,
 						ErrorDescription: &desc,
-						ErrorCode:        res.ErrorCode,
+						ErrorCode:        locRes.ErrorCode,
 					},
 				}
 				h.logger.Warn("location section failed",
 					"request_id", requestID,
-					"error", res.ErrorReason,
-					"error_code", res.ErrorCode,
+					"error", locRes.ErrorReason,
+					"error_code", locRes.ErrorCode,
 				)
 			}
 		} else {
@@ -395,30 +448,98 @@ func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID 
 
 		if q.weatherErr != "" {
 			desc := q.weatherErr
-			weatherStatus = RequestStatus{
+			weatherSection.Status = RequestStatus{
 				StatusCode:       -1,
 				ErrorDescription: &desc,
 				ErrorCode:        http.StatusBadRequest,
 			}
 			ev.WeatherSource = events.SourceError
 		} else if q.weatherProvider != "" {
-			requestedUpstreams++
-			weatherStatus = stubStatus
-			ev.WeatherSource = events.SourceError
+			if hasWeathRes {
+				ev.WeatherSource = weatherRes.Source
+				switch weatherRes.Source {
+				case events.SourceCache, events.SourceRemote, events.SourceStale:
+					succeededUpstreams++
+					prov := weatherRes.Weather.Provider
+					var precip float64
+					if weatherRes.Weather.PrecipProbability != nil {
+						precip = *weatherRes.Weather.PrecipProbability
+					}
+					weatherSection = WeatherSection{
+						WeatherProvider:   &prov,
+						Icon:              weatherRes.Weather.Icon,
+						PrecipProbability: precip,
+						Temperature:       weatherRes.Weather.Temperature,
+						TemperatureHigh:   weatherRes.Weather.TemperatureHigh,
+						TemperatureLow:    weatherRes.Weather.TemperatureLow,
+						WindSpeed:         weatherRes.Weather.WindSpeed,
+						Humidity:          weatherRes.Weather.Humidity,
+						Pressure:          weatherRes.Weather.Pressure,
+						Status:            sectionSuccessStatus(weatherRes.Source, weatherRes.CacheAge, weatherRes.ErrorCode, weatherRes.ErrorReason),
+					}
+					applyWeatherEvent(ev, weatherRes.Weather)
+				default:
+					ev.WeatherSource = events.SourceError
+					desc := weatherRes.ErrorReason
+					weatherSection = WeatherSection{
+						Status: RequestStatus{
+							StatusCode:       -1,
+							ErrorDescription: &desc,
+							ErrorCode:        weatherRes.ErrorCode,
+						},
+					}
+					h.logger.Warn("weather section failed",
+						"request_id", requestID,
+						"error", weatherRes.ErrorReason,
+						"error_code", weatherRes.ErrorCode,
+					)
+				}
+			} else {
+				weatherSection.Status = stubStatus
+				ev.WeatherSource = events.SourceError
+			}
 		}
 	}
+
 	if q.exchangeErr != "" {
 		desc := q.exchangeErr
-		exchangeStatus = RequestStatus{
+		exchangeSection.Status = RequestStatus{
 			StatusCode:       -1,
 			ErrorDescription: &desc,
 			ErrorCode:        http.StatusBadRequest,
 		}
 		ev.ExchangeSource = events.SourceError
 	} else if q.hasExchange {
-		requestedUpstreams++
-		exchangeStatus = stubStatus
-		ev.ExchangeSource = events.SourceError
+		if hasExchRes {
+			ev.ExchangeSource = exchRes.Source
+			switch exchRes.Source {
+			case events.SourceCache, events.SourceRemote, events.SourceStale:
+				succeededUpstreams++
+				exchangeSection = ExchangeSection{
+					ExchangeRate: exchRes.Exchange.Rate,
+					Status:       sectionSuccessStatus(exchRes.Source, exchRes.CacheAge, exchRes.ErrorCode, exchRes.ErrorReason),
+				}
+				applyExchangeEvent(ev, exchRes.Exchange)
+			default:
+				ev.ExchangeSource = events.SourceError
+				desc := exchRes.ErrorReason
+				exchangeSection = ExchangeSection{
+					Status: RequestStatus{
+						StatusCode:       -1,
+						ErrorDescription: &desc,
+						ErrorCode:        exchRes.ErrorCode,
+					},
+				}
+				h.logger.Warn("exchange section failed",
+					"request_id", requestID,
+					"error", exchRes.ErrorReason,
+					"error_code", exchRes.ErrorCode,
+				)
+			}
+		} else {
+			exchangeSection.Status = stubStatus
+			ev.ExchangeSource = events.SourceError
+		}
 	}
 
 	h.telemetry.RecordSectionRequest(r.Context(), "location", ev.LocationSource)
@@ -435,10 +556,26 @@ func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID 
 		ServerVersion: h.version,
 		RefInterval:   h.refInterval,
 		Location:      locSection,
-		Weather:       WeatherSection{Status: weatherStatus},
-		Exchange:      ExchangeSection{Status: exchangeStatus},
+		Weather:       weatherSection,
+		Exchange:      exchangeSection,
 	}
 	h.writeJSON(w, http.StatusOK, resp)
+}
+
+func sectionSuccessStatus(source string, cacheAge time.Duration, errCode int, errReason string) RequestStatus {
+	status := RequestStatus{StatusCode: 1}
+	if source == events.SourceStale {
+		desc := "stale cache: " + errReason
+		ageSec := int(cacheAge / time.Second)
+		if ageSec < 0 {
+			ageSec = 0
+		}
+		status.ErrorDescription = &desc
+		status.ErrorCode = errCode
+		status.Stale = true
+		status.CacheAgeSeconds = &ageSec
+	}
+	return status
 }
 
 func applyLocationEvent(ev *events.WatchUsageEvent, loc location.Location) {
@@ -448,6 +585,25 @@ func applyLocationEvent(ev *events.WatchUsageEvent, loc location.Location) {
 	ev.LocalityName = events.StringPtr(loc.LocalityName)
 	ev.CountryName = events.StringPtr(loc.CountryName)
 	ev.CountryCode = events.StringPtr(loc.CountryCode)
+}
+
+func applyWeatherEvent(ev *events.WatchUsageEvent, w weather.Weather) {
+	ev.WeatherProvider = events.StringPtr(w.Provider)
+	if w.Icon != nil {
+		ev.Icon = events.StringPtr(*w.Icon)
+	}
+	ev.Temperature = events.Float64Ptr(w.Temperature)
+	ev.TemperatureHigh = w.TemperatureHigh
+	ev.TemperatureLow = w.TemperatureLow
+	ev.WindSpeed = events.Float64Ptr(w.WindSpeed)
+	ev.PrecipProbability = w.PrecipProbability
+	ev.Humidity = events.Float64Ptr(w.Humidity)
+	ev.Pressure = events.Float64Ptr(w.Pressure)
+}
+
+func applyExchangeEvent(ev *events.WatchUsageEvent, ex exchange.Exchange) {
+	ev.ExchangeRate = events.Float64Ptr(ex.Rate)
+	ev.ExchangeProvider = events.StringPtr(ex.Provider)
 }
 
 func buildBaseEvent(q watchQuery, requestID string, start time.Time) *events.WatchUsageEvent {
