@@ -2,11 +2,12 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 [--bucket <name>] [--local-dir <dir>]" >&2
+  echo "Usage: $0 [--bucket <name>] [--profile <name>] [--local-dir <dir>]" >&2
   exit 1
 }
 
 bucket="${S3_BUCKET:-ib.wf-proxy-events}"
+aws_profile="${AWS_PROFILE:-}"
 local_dir="${ANALYTICS_DATA_ROOT:-}"
 duckdb_bin="${DUCKDB_BIN:-duckdb}"
 aws_bin="${AWS_BIN:-aws}"
@@ -16,6 +17,11 @@ while [[ $# -gt 0 ]]; do
     --bucket)
       [[ $# -ge 2 ]] || usage
       bucket="$2"
+      shift 2
+      ;;
+    --profile)
+      [[ $# -ge 2 ]] || usage
+      aws_profile="$2"
       shift 2
       ;;
     --local-dir)
@@ -44,12 +50,52 @@ require_cmd() {
   fi
 }
 
+run_aws() {
+  if [[ -n "$aws_profile" ]]; then
+    # Unset ambient write-only AWS_ACCESS_KEY_ID/SECRET (e.g. from .env.local) so the profile wins.
+    env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+      AWS_PROFILE="$aws_profile" "$aws_bin" "$@"
+  else
+    "$aws_bin" "$@"
+  fi
+}
+
+build_s3_prelude() {
+  local creds key_id="" secret_key="" session_token="" line
+  creds="$(run_aws configure export-credentials --format env-no-export)" || {
+    echo "error: failed to export AWS credentials (profile=${aws_profile:-default})" >&2
+    exit 1
+  }
+  while IFS= read -r line; do
+    case "$line" in
+      AWS_ACCESS_KEY_ID=*) key_id="${line#*=}" ;;
+      AWS_SECRET_ACCESS_KEY=*) secret_key="${line#*=}" ;;
+      AWS_SESSION_TOKEN=*) session_token="${line#*=}" ;;
+    esac
+  done <<< "$creds"
+  if [[ -z "$key_id" || -z "$secret_key" ]]; then
+    echo "error: AWS credentials missing KEY_ID or SECRET (profile=${aws_profile:-default})" >&2
+    exit 1
+  fi
+  local token_clause=""
+  if [[ -n "$session_token" ]]; then
+    token_clause=", SESSION_TOKEN $(sql_quote "$session_token")"
+  fi
+  printf "LOAD httpfs;\nCREATE SECRET (TYPE s3, PROVIDER config, KEY_ID %s, SECRET %s%s, REGION 'eu-central-1');\n" \
+    "$(sql_quote "$key_id")" "$(sql_quote "$secret_key")" "$token_clause"
+}
+
 require_cmd "$duckdb_bin"
 if [[ -z "$local_dir" ]]; then
   require_cmd "$aws_bin"
   if [[ ! "$bucket" =~ ^[A-Za-z0-9._-]+$ ]]; then
     echo "error: invalid S3 bucket name: $bucket" >&2
     exit 1
+  fi
+  if [[ -z "$aws_profile" ]]; then
+    if "$aws_bin" configure list-profiles 2>/dev/null | grep -Fxq "wf-proxy-events"; then
+      aws_profile="wf-proxy-events"
+    fi
   fi
 else
   local_dir="${local_dir%/}"
@@ -60,9 +106,7 @@ cutoff_date="$(date -u -d '30 minutes ago' +%Y-%m-%d)"
 
 s3_prelude=""
 if [[ -z "$local_dir" ]]; then
-  s3_prelude="INSTALL httpfs;
-LOAD httpfs;
-CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION 'eu-central-1');"
+  s3_prelude="$(build_s3_prelude)"
 fi
 
 list_partitions() {
@@ -84,12 +128,12 @@ list_partitions() {
     done | LC_ALL=C sort -u
   else
     local out
-    out="$("$aws_bin" s3api list-objects-v2 \
+    out="$(run_aws s3api list-objects-v2 \
       --bucket "$bucket" \
       --prefix "${prefix}/" \
       --delimiter "/" \
       --query 'CommonPrefixes[].Prefix' \
-      --output text)"
+      --output text)" || return 1
     [[ -n "$out" && "$out" != "None" ]] || return 0
     local item
     for item in $out; do
@@ -102,7 +146,8 @@ list_partitions() {
 
 run_duckdb() {
   local sql="$1"
-  "$duckdb_bin" -batch -noheader -list -c "$sql"
+  # Pipe SQL via stdin so S3 credentials never appear in process argv.
+  printf '%s\n' "$sql" | "$duckdb_bin" -batch -noheader -list
 }
 
 raw_list="$(list_partitions "raw")"
@@ -165,7 +210,7 @@ SELECT
     if [[ -n "$local_dir" ]]; then
       rm -f "$daily_parquet"
     else
-      "$aws_bin" s3 rm "$daily_parquet" >/dev/null 2>&1 || true
+      run_aws s3 rm "$daily_parquet" >/dev/null 2>&1 || true
     fi
   }
 
@@ -195,7 +240,7 @@ SELECT
   if [[ -n "$local_dir" ]]; then
     rm -rf "${local_dir}/raw/dt=${dt}"
   else
-    "$aws_bin" s3 rm "s3://${bucket}/raw/dt=${dt}/" --recursive >/dev/null
+    run_aws s3 rm "s3://${bucket}/raw/dt=${dt}/" --recursive >/dev/null
   fi
 
   echo "compacted dt=${dt}: ${parquet_count} events verified, raw/dt=${dt}/ removed"

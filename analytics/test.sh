@@ -109,8 +109,20 @@ cat > "${fake_bin}/aws" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 log_file="${FAKE_AWS_LOG:?}"
-printf 'AWS: %s\n' "$*" >> "$log_file"
-if [[ "$1" == "s3api" && "$2" == "list-objects-v2" ]]; then
+printf 'AWS (profile=%s): %s\n' "${AWS_PROFILE:-}" "$*" >> "$log_file"
+if [[ "${1:-}" == "configure" && "${2:-}" == "list-profiles" ]]; then
+  printf '%s\n' "${FAKE_AWS_PROFILES:-wf-proxy-events}"
+  exit 0
+fi
+if [[ "${1:-}" == "configure" && "${2:-}" == "export-credentials" ]]; then
+  printf 'AWS_ACCESS_KEY_ID=AKIAFAKEKEY\nAWS_SECRET_ACCESS_KEY=FAKESECRET\n'
+  exit 0
+fi
+if [[ "${1:-}" == "s3api" && "${2:-}" == "list-objects-v2" ]]; then
+  if [[ "${FAKE_S3_FAIL:-false}" == "true" ]]; then
+    echo "aws: [ERROR]: AccessDenied" >&2
+    exit 254
+  fi
   prefix=""
   for ((i=1; i<=$#; i++)); do
     if [[ "${!i}" == "--prefix" ]]; then
@@ -126,7 +138,7 @@ if [[ "$1" == "s3api" && "$2" == "list-objects-v2" ]]; then
   fi
   exit 0
 fi
-if [[ "$1" == "s3" && "$2" == "rm" ]]; then
+if [[ "${1:-}" == "s3" && "${2:-}" == "rm" ]]; then
   exit 0
 fi
 echo "unexpected aws call: $*" >&2
@@ -209,12 +221,23 @@ FAKE_DUCKDB_LOG="$log_1d" FAKE_AWS_LOG="$aws_1d" \
   "$report_sh" "$query_sql" --bucket ib.wf-proxy-events-staging >/dev/null
 
 sql_1d="$(cat "$log_1d")"
+aws_out_1d="$(cat "$aws_1d")"
+assert_contains "$aws_out_1d" "AWS (profile=wf-proxy-events): s3api list-objects-v2" "S3 mode should default to wf-proxy-events profile when present"
 assert_contains "$sql_1d" ".output /dev/null" "prelude output must be suppressed before query output"
-assert_contains "$sql_1d" "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION 'eu-central-1');" "S3 mode must configure httpfs credential_chain secret"
+assert_contains "$sql_1d" "LOAD httpfs;" "S3 mode must load httpfs"
+assert_contains "$sql_1d" "CREATE SECRET (TYPE s3, PROVIDER config, KEY_ID 'AKIAFAKEKEY', SECRET 'FAKESECRET', REGION 'eu-central-1');" "S3 mode must configure httpfs config secret from aws credentials"
 assert_contains "$sql_1d" "s3://ib.wf-proxy-events-staging/daily/dt=*/events.parquet" "S3 mode must use --bucket override"
 assert_contains "$sql_1d" "s3://ib.wf-proxy-events-staging/raw/dt=2025-01-02/*.ndjson.gz" "S3 mode must include uncompacted raw/"
 assert_not_contains "$sql_1d" "raw/dt=2025-01-01" "S3 mode must exclude compacted raw/ date"
 pass "report.sh S3 mode with --bucket override and httpfs secret"
+
+# 1d1. report.sh fails fast when S3 ListObjectsV2 returns an error
+if FAKE_DUCKDB_LOG="${tmp_dir}/log_1d1.txt" FAKE_AWS_LOG="${tmp_dir}/aws_1d1.txt" \
+  FAKE_S3_FAIL=true DUCKDB_BIN="${fake_bin}/duckdb" AWS_BIN="${fake_bin}/aws" \
+  "$report_sh" "$query_sql" --bucket ib.wf-proxy-events-staging >/dev/null 2>&1; then
+  fail "report.sh must exit non-zero when S3 list-objects-v2 fails"
+fi
+pass "report.sh fails fast on S3 ListObjectsV2 error"
 
 # 1d2. report.sh --to without --from computes 30 inclusive days ending at --to
 log_1d2="${tmp_dir}/log_1d2.txt"
@@ -272,7 +295,7 @@ FAKE_DUCKDB_LOG="$log_1g" FAKE_AWS_LOG="$aws_1g" FAKE_VERIFY_COUNTS="5|5" \
   "$compact_sh" --bucket ib.wf-proxy-events-staging >/dev/null
 
 aws_out_1g="$(cat "$aws_1g")"
-assert_contains "$aws_out_1g" "AWS: s3 rm s3://ib.wf-proxy-events-staging/raw/dt=2025-01-01/ --recursive" "S3 mode should delete verified compacted raw/ prefix"
+assert_contains "$aws_out_1g" "AWS (profile=wf-proxy-events): s3 rm s3://ib.wf-proxy-events-staging/raw/dt=2025-01-01/ --recursive" "S3 mode should delete verified compacted raw/ prefix"
 assert_not_contains "$aws_out_1g" "dt=${today_utc}" "S3 mode must not delete today UTC raw/"
 pass "compact.sh S3 mode with --bucket override and aws s3 rm --recursive"
 
