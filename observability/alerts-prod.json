@@ -1,0 +1,813 @@
+{
+  "title": "wf-proxy-prod",
+  "folderUid": "wf-proxy",
+  "interval": 60,
+  "rules": [
+    {
+      "uid": "wf-proxy-endpoint-down",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyEndpointDown",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "min(probe_success{job=\"wf-proxy-health\"})",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "$A == 0",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "Alerting",
+      "execErrState": "Error",
+      "for": "3m",
+      "annotations": {
+        "summary": "wf-proxy public health endpoint is down or unreachable",
+        "description": "Synthetic probe wf-proxy-health failed or stopped reporting for 3m."
+      },
+      "labels": {
+        "severity": "critical",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-metrics-silent",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyMetricsSilent",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "count(wf_proxy_process_start_time_seconds{service_name=\"wf-proxy\", deployment_environment_name=\"prod\"})",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "$A < 1",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "Alerting",
+      "execErrState": "Error",
+      "for": "3m",
+      "annotations": {
+        "summary": "No prod wf-proxy replicas are reporting metrics",
+        "description": "Zero wf-proxy prod instances reported wf_proxy_process_start_time_seconds for 3m."
+      },
+      "labels": {
+        "severity": "critical",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-replica-degraded",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyReplicaDegraded",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "count(wf_proxy_process_start_time_seconds{service_name=\"wf-proxy\", deployment_environment_name=\"prod\"}) < 2",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "10m",
+      "annotations": {
+        "summary": "wf-proxy prod running with fewer than 2 replicas",
+        "description": "Fewer than 2 wf-proxy prod replicas have been reporting metrics for 10m."
+      },
+      "labels": {
+        "severity": "warning",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-tls-cert-expiring",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyTlsCertExpiring",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "(min(probe_ssl_earliest_cert_expiry{job=\"wf-proxy-health\"}) - time()) / 86400 < 14",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "1h",
+      "annotations": {
+        "summary": "TLS certificate for watch.ivan-b.com expires in less than 14 days",
+        "description": "Synthetic probe wf-proxy-health reports TLS certificate expiry below 14 days."
+      },
+      "labels": {
+        "severity": "warning",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-5xx-spike",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxy5xxSpike",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "sum(increase(wf_proxy_http_requests_total{deployment_environment_name=\"prod\", route=\"/watch-api/v2/YAFace\", status_code=~\"5..\"}[5m])) >= 3 and (sum(rate(wf_proxy_http_requests_total{deployment_environment_name=\"prod\", route=\"/watch-api/v2/YAFace\", status_code=~\"5..\"}[5m])) / clamp_min(sum(rate(wf_proxy_http_requests_total{deployment_environment_name=\"prod\", route=\"/watch-api/v2/YAFace\"}[5m])), 1e-9)) > 0.05",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "5m",
+      "annotations": {
+        "summary": "wf-proxy 5xx error rate exceeded 5% on /watch-api/v2/YAFace",
+        "description": "At least 3 HTTP 5xx responses and >5% 5xx rate over 5m on /watch-api/v2/YAFace."
+      },
+      "labels": {
+        "severity": "critical",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-upstream-auth-failure",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyUpstreamAuthFailure",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "sum by (provider) (increase(wf_proxy_upstream_requests_total{deployment_environment_name=\"prod\", outcome=\"auth_error\"}[5m])) >= 2",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "2m",
+      "annotations": {
+        "summary": "Upstream authentication failures detected for {{ $labels.provider }}",
+        "description": "At least 2 auth_error responses from upstream provider {{ $labels.provider }} in 5m."
+      },
+      "labels": {
+        "severity": "critical",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-upstream-outage",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyUpstreamOutage",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 900,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "(sum by (provider) (increase(wf_proxy_upstream_requests_total{deployment_environment_name=\"prod\", provider=~\"Geoapify|AppleDarkSky|OpenWeather\", outcome=~\"server_error|timeout|network_error|rate_limited\"}[10m])) >= 5) and (sum by (provider) (rate(wf_proxy_upstream_requests_total{deployment_environment_name=\"prod\", provider=~\"Geoapify|AppleDarkSky|OpenWeather\", outcome=~\"server_error|timeout|network_error|rate_limited\"}[10m])) / clamp_min(sum by (provider) (rate(wf_proxy_upstream_requests_total{deployment_environment_name=\"prod\", provider=~\"Geoapify|AppleDarkSky|OpenWeather\"}[10m])), 1e-9)) > 0.5",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 900,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "10m",
+      "annotations": {
+        "summary": "Upstream provider {{ $labels.provider }} experiencing >50% failure rate",
+        "description": "Provider {{ $labels.provider }} had >=5 failures and >50% failure rate over 10m."
+      },
+      "labels": {
+        "severity": "critical",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-fx-total-failure",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyFxTotalFailure",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 900,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "(sum(increase(wf_proxy_upstream_requests_total{deployment_environment_name=\"prod\", provider=\"Frankfurter\", outcome!=\"ok\"}[15m])) >= 2) or (sum(increase(wf_proxy_section_requests_total{deployment_environment_name=\"prod\", section=\"exchange\", source=\"error\"}[10m])) >= 3)",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 900,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "5m",
+      "annotations": {
+        "summary": "FX exchange resolution failing across primary and fallback",
+        "description": "Frankfurter fallback errors >=2 in 15m or exchange section errors >=3 in 10m."
+      },
+      "labels": {
+        "severity": "critical",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-fx-fallback-active",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyFxFallbackActive",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "max(wf_proxy_fx_circuit_breaker_open{deployment_environment_name=\"prod\", provider=\"TwelveData\"}) == 1",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "5m",
+      "annotations": {
+        "summary": "TwelveData circuit breaker is open; serving FX via Frankfurter fallback",
+        "description": "wf_proxy_fx_circuit_breaker_open for TwelveData has been open for 5m."
+      },
+      "labels": {
+        "severity": "info",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-s3-sink-errors",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyS3SinkErrors",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 900,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "(sum(increase(wf_proxy_s3_flushes_total{deployment_environment_name=\"prod\", status=\"error\"}[15m])) >= 3) or (max(wf_proxy_s3_pending_events{deployment_environment_name=\"prod\"}) > 2000)",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 900,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "10m",
+      "annotations": {
+        "summary": "S3 Watch Usage Event sink flush errors or backlog growing",
+        "description": "S3 flush errors >=3 in 15m or pending event backlog >2000 for 10m."
+      },
+      "labels": {
+        "severity": "warning",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-s3-events-dropped",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyS3EventsDropped",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "sum(increase(wf_proxy_s3_events_dropped_total{deployment_environment_name=\"prod\"}[10m])) >= 1",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "0m",
+      "annotations": {
+        "summary": "S3 Watch Usage Events were dropped in prod",
+        "description": "One or more Watch Usage Events were dropped in the last 10m."
+      },
+      "labels": {
+        "severity": "critical",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-high-latency",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyHighLatency",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "(histogram_quantile(0.95, sum by (le) (rate(wf_proxy_http_request_duration_seconds_bucket{deployment_environment_name=\"prod\", route=\"/watch-api/v2/YAFace\"}[5m]))) > 3.5) and (sum(rate(wf_proxy_http_request_duration_seconds_count{deployment_environment_name=\"prod\", route=\"/watch-api/v2/YAFace\"}[5m])) > 0.05)",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "10m",
+      "annotations": {
+        "summary": "wf-proxy p95 latency exceeded 3.5s on /watch-api/v2/YAFace",
+        "description": "p95 HTTP duration on /watch-api/v2/YAFace has been >3.5s with active traffic (>0.05 req/s) for 10m."
+      },
+      "labels": {
+        "severity": "warning",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    },
+    {
+      "uid": "wf-proxy-rate-limit-flood",
+      "orgID": 1,
+      "folderUID": "wf-proxy",
+      "ruleGroup": "wf-proxy-prod",
+      "title": "WfProxyRateLimitFlood",
+      "condition": "B",
+      "data": [
+        {
+          "refId": "A",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__PROMETHEUS_UID__",
+          "model": {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "__PROMETHEUS_UID__"
+            },
+            "editorMode": "code",
+            "expr": "sum(increase(wf_proxy_rate_limit_rejected_total{deployment_environment_name=\"prod\", reason=~\"throttle_5s|daily_quota\"}[5m])) >= 25",
+            "instant": true,
+            "intervalMs": 1000,
+            "maxDataPoints": 43200,
+            "range": false,
+            "refId": "A"
+          }
+        },
+        {
+          "refId": "B",
+          "queryType": "",
+          "relativeTimeRange": {
+            "from": 600,
+            "to": 0
+          },
+          "datasourceUid": "__expr__",
+          "model": {
+            "datasource": {
+              "type": "__expr__",
+              "uid": "__expr__"
+            },
+            "expression": "is_number($A)",
+            "refId": "B",
+            "type": "math"
+          }
+        }
+      ],
+      "noDataState": "OK",
+      "execErrState": "Error",
+      "for": "10m",
+      "annotations": {
+        "summary": "Elevated per-Device ID rate-limit rejections in prod",
+        "description": "At least 25 throttle_5s/daily_quota rejections in 5m sustained for 10m."
+      },
+      "labels": {
+        "severity": "warning",
+        "service": "wf-proxy",
+        "env": "prod"
+      }
+    }
+  ]
+}

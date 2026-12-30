@@ -18,6 +18,10 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 sops_file="${OBSERVABILITY_SOPS_FILE:-${script_dir}/observability.sops.env}"
 folder_file="${script_dir}/folder.json"
 dashboard_file="${script_dir}/dashboard-operations.json"
+contact_point_file="${script_dir}/contact-point-ntfy.json"
+notification_policy_file="${script_dir}/notification-policy.json"
+alerts_file="${script_dir}/alerts-prod.json"
+synthetic_check_file="${script_dir}/synthetic-check.json"
 
 required_cmds=(jq)
 if [[ "$dry_run" == false ]]; then
@@ -84,11 +88,15 @@ require_var() {
 if [[ "$dry_run" == false ]]; then
   require_var GRAFANA_URL
   require_var GRAFANA_SERVICE_ACCOUNT_TOKEN
+  require_var GRAFANA_SM_API_URL
+  require_var GRAFANA_SM_TOKEN
+  require_var NTFY_BEARER_TOKEN
 fi
 require_var PROMETHEUS_DATASOURCE_UID
 require_var LOKI_DATASOURCE_UID
 
 GRAFANA_URL="${GRAFANA_URL%/}"
+GRAFANA_SM_API_URL="${GRAFANA_SM_API_URL%/}"
 
 grafana_api() {
   local method="$1"
@@ -112,6 +120,25 @@ grafana_api() {
   fi
 
   curl "${curl_args[@]}" "${GRAFANA_URL}${path}"
+}
+
+sm_api() {
+  local method="$1"
+  local path="$2"
+  local payload="${3:-}"
+
+  local curl_args=(
+    --silent --show-error
+    --request "$method"
+    --header "Authorization: Bearer ${GRAFANA_SM_TOKEN}"
+    --header "Content-Type: application/json"
+    --write-out $'\n%{http_code}'
+  )
+  if [[ -n "$payload" ]]; then
+    curl_args+=(--data "$payload")
+  fi
+
+  curl "${curl_args[@]}" "${GRAFANA_SM_API_URL}${path}"
 }
 
 render_dashboard_payload() {
@@ -198,5 +225,190 @@ sync_dashboard() {
   echo "synced dashboard: ${dash_uid} (${dash_title}) -> $(jq -r '.url // "ok"' <<< "$body")"
 }
 
+sync_contact_point() {
+  local token="${NTFY_BEARER_TOKEN:-dry-run-token}"
+  local payload cp_uid cp_name
+  payload="$(jq -c --arg token "$token" '
+    walk(
+      if type == "string" and . == "__NTFY_BEARER_TOKEN__" then
+        $token
+      else
+        .
+      end
+    )
+  ' "$contact_point_file")"
+
+  if grep -q '__NTFY_BEARER_TOKEN__' <<< "$payload"; then
+    echo "error: unsubstituted __NTFY_BEARER_TOKEN__ placeholder remains in contact point payload" >&2
+    exit 1
+  fi
+
+  cp_uid="$(jq -er '.uid' <<< "$payload")"
+  cp_name="$(jq -er '.name' <<< "$payload")"
+
+  if [[ "$dry_run" == true ]]; then
+    echo "dry-run: contact point ${cp_uid} (${cp_name}) validated"
+    return 0
+  fi
+
+  local resp status body exists
+  resp="$(grafana_api GET "/api/v1/provisioning/contact-points" "")"
+  status="${resp##*$'\n'}"
+  body="${resp%$'\n'*}"
+  if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
+    echo "error: GET /api/v1/provisioning/contact-points returned HTTP ${status}: ${body}" >&2
+    exit 1
+  fi
+
+  exists="$(jq -r --arg uid "$cp_uid" 'any(.[]; .uid == $uid)' <<< "$body")"
+  if [[ "$exists" == "true" ]]; then
+    resp="$(grafana_api PUT "/api/v1/provisioning/contact-points/${cp_uid}" "$payload" "X-Disable-Provenance: true")"
+  else
+    resp="$(grafana_api POST "/api/v1/provisioning/contact-points" "$payload" "X-Disable-Provenance: true")"
+  fi
+
+  status="${resp##*$'\n'}"
+  body="${resp%$'\n'*}"
+  if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
+    echo "error: syncing contact point ${cp_uid} returned HTTP ${status}: ${body}" >&2
+    exit 1
+  fi
+  echo "synced contact point: ${cp_uid} (${cp_name})"
+}
+
+sync_notification_policy() {
+  local payload receiver cp_name
+  payload="$(jq -c . "$notification_policy_file")"
+  receiver="$(jq -er '.receiver' <<< "$payload")"
+  cp_name="$(jq -er '.name' "$contact_point_file")"
+  if [[ "$receiver" != "$cp_name" ]]; then
+    echo "error: notification policy receiver (${receiver}) does not match contact point name (${cp_name})" >&2
+    exit 1
+  fi
+
+  if [[ "$dry_run" == true ]]; then
+    echo "dry-run: notification policy (receiver=${receiver}) validated"
+    return 0
+  fi
+
+  local resp status body
+  resp="$(grafana_api PUT "/api/v1/provisioning/policies" "$payload" "X-Disable-Provenance: true")"
+  status="${resp##*$'\n'}"
+  body="${resp%$'\n'*}"
+  if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
+    echo "error: PUT /api/v1/provisioning/policies returned HTTP ${status}: ${body}" >&2
+    exit 1
+  fi
+  echo "synced notification policy: receiver=${receiver}"
+}
+
+sync_alerts() {
+  local folder_uid payload group_title rule_count
+  folder_uid="$(jq -er '.uid' "$folder_file")"
+  payload="$(jq -c --arg prom_uid "$PROMETHEUS_DATASOURCE_UID" '
+    walk(
+      if type == "string" and . == "__PROMETHEUS_UID__" then
+        $prom_uid
+      else
+        .
+      end
+    )
+  ' "$alerts_file")"
+
+  if grep -q '__PROMETHEUS_UID__' <<< "$payload"; then
+    echo "error: unsubstituted __PROMETHEUS_UID__ placeholder remains in alerts payload" >&2
+    exit 1
+  fi
+
+  group_title="$(jq -er '.title' <<< "$payload")"
+  rule_count="$(jq -er '.rules | length' <<< "$payload")"
+  if [[ "$(jq -er '.folderUid' <<< "$payload")" != "$folder_uid" ]]; then
+    echo "error: alerts folderUid does not match folder.json uid (${folder_uid})" >&2
+    exit 1
+  fi
+
+  if [[ "$dry_run" == true ]]; then
+    echo "dry-run: alert rule group ${group_title} (${rule_count} rules) in folder ${folder_uid} validated"
+    return 0
+  fi
+
+  local resp status body
+  resp="$(grafana_api PUT "/api/v1/provisioning/folder/${folder_uid}/rule-groups/${group_title}" "$payload" "X-Disable-Provenance: true")"
+  status="${resp##*$'\n'}"
+  body="${resp%$'\n'*}"
+  if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
+    echo "error: PUT rule-groups/${group_title} returned HTTP ${status}: ${body}" >&2
+    exit 1
+  fi
+  echo "synced alert rule group: ${group_title} (${rule_count} rules)"
+}
+
+sync_synthetic_check() {
+  local base_payload job target
+  base_payload="$(jq -c . "$synthetic_check_file")"
+  job="$(jq -er '.job' <<< "$base_payload")"
+  target="$(jq -er '.target' <<< "$base_payload")"
+
+  if [[ "$dry_run" == true ]]; then
+    echo "dry-run: synthetic check ${job} (${target}) validated"
+    return 0
+  fi
+
+  local resp status body probe_id
+  resp="$(sm_api GET "/api/v1/probe/list" "")"
+  status="${resp##*$'\n'}"
+  body="${resp%$'\n'*}"
+  if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
+    echo "error: GET /api/v1/probe/list returned HTTP ${status}: ${body}" >&2
+    exit 1
+  fi
+
+  probe_id="$(jq -er '
+    ([.[] | select(.online == true and .public == true and .name == "Frankfurt")][0]
+      // [.[] | select(.online == true and .public == true and .name == "Amsterdam")][0])
+    | .id
+  ' <<< "$body")" || {
+    echo "error: no online public Frankfurt or Amsterdam probe found in Synthetic Monitoring" >&2
+    exit 1
+  }
+
+  local payload
+  payload="$(jq -c --argjson probe_id "$probe_id" '.probes = [$probe_id]' <<< "$base_payload")"
+
+  resp="$(sm_api GET "/api/v1/check/list" "")"
+  status="${resp##*$'\n'}"
+  body="${resp%$'\n'*}"
+  if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
+    echo "error: GET /api/v1/check/list returned HTTP ${status}: ${body}" >&2
+    exit 1
+  fi
+
+  local existing_id existing_tenant
+  existing_id="$(jq -r --arg job "$job" '([.[] | select(.job == $job)][0].id) // empty' <<< "$body")"
+  if [[ -n "$existing_id" ]]; then
+    existing_tenant="$(jq -r --arg job "$job" '([.[] | select(.job == $job)][0].tenantId) // empty' <<< "$body")"
+    if [[ -n "$existing_tenant" ]]; then
+      payload="$(jq -c --argjson id "$existing_id" --argjson tenantId "$existing_tenant" '.id = $id | .tenantId = $tenantId' <<< "$payload")"
+    else
+      payload="$(jq -c --argjson id "$existing_id" '.id = $id' <<< "$payload")"
+    fi
+    resp="$(sm_api POST "/api/v1/check/update" "$payload")"
+  else
+    resp="$(sm_api POST "/api/v1/check/add" "$payload")"
+  fi
+
+  status="${resp##*$'\n'}"
+  body="${resp%$'\n'*}"
+  if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
+    echo "error: syncing synthetic check ${job} returned HTTP ${status}: ${body}" >&2
+    exit 1
+  fi
+  echo "synced synthetic check: ${job} (${target}, probe=${probe_id})"
+}
+
 sync_folder
 sync_dashboard
+sync_contact_point
+sync_notification_policy
+sync_alerts
+sync_synthetic_check

@@ -1,0 +1,32 @@
+{
+  "job": "wf-proxy-health",
+  "target": "https://watch.ivan-b.com/watch-api/health",
+  "frequency": 60000,
+  "timeout": 5000,
+  "enabled": true,
+  "alertSensitivity": "none",
+  "basicMetricsOnly": false,
+  "probes": [],
+  "labels": [
+    {
+      "name": "service",
+      "value": "wf-proxy"
+    },
+    {
+      "name": "env",
+      "value": "prod"
+    }
+  ],
+  "settings": {
+    "http": {
+      "method": "GET",
+      "ipVersion": "V4",
+      "noFollowRedirects": true,
+      "validStatusCodes": [200],
+      "failIfBodyNotMatchesRegexp": ["^ok$"],
+      "tlsConfig": {
+        "insecureSkipVerify": false
+      }
+    }
+  }
+}

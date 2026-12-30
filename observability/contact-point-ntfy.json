@@ -1,0 +1,16 @@
+{
+  "uid": "wf-proxy-ntfy",
+  "name": "ntfy-wf-proxy",
+  "type": "webhook",
+  "disableResolveMessage": false,
+  "settings": {
+    "url": "https://ntfy.bdgn.me/",
+    "httpMethod": "POST",
+    "authorization_scheme": "Bearer",
+    "authorization_credentials": "__NTFY_BEARER_TOKEN__",
+    "payload": {
+      "template": "{{- $status := \"FIRING\" -}}{{- if eq .Status \"resolved\" -}}{{- $status = \"RESOLVED\" -}}{{- end -}}{{- $alertname := or .GroupLabels.alertname .CommonLabels.alertname \"wf-proxy\" -}}{{- $severity := or .GroupLabels.severity .CommonLabels.severity \"info\" -}}{{- $priority := 2 -}}{{- $tag := \"information_source\" -}}{{- if eq .Status \"resolved\" -}}{{- $priority = 2 -}}{{- $tag = \"white_check_mark\" -}}{{- else if eq $severity \"critical\" -}}{{- $priority = 4 -}}{{- $tag = \"rotating_light\" -}}{{- else if eq $severity \"warning\" -}}{{- $priority = 3 -}}{{- $tag = \"warning\" -}}{{- end -}}{{- $msg := \"\" -}}{{- range $i, $a := .Alerts -}}{{- if $i -}}{{- $msg = printf \"%s\\n\" $msg -}}{{- end -}}{{- $summary := or $a.Annotations.summary $a.Annotations.description $alertname -}}{{- $lbls := \"\" -}}{{- range $j, $p := $a.Labels.SortedPairs -}}{{- if $j -}}{{- $lbls = printf \"%s, \" $lbls -}}{{- end -}}{{- $lbls = printf \"%s%s=%s\" $lbls $p.Name $p.Value -}}{{- end -}}{{- $msg = printf \"%s[%s] %s (%s)\" $msg (toUpper $a.Status) $summary $lbls -}}{{- end -}}{{- if eq $msg \"\" -}}{{- $msg = printf \"%s: %s\" $status $alertname -}}{{- end -}}{{- coll.Dict \"topic\" \"wf-proxy\" \"title\" (printf \"[%s] %s\" $status $alertname) \"priority\" $priority \"tags\" (coll.Slice $tag) \"click\" .ExternalURL \"message\" $msg | data.ToJSON -}}",
+      "vars": {}
+    }
+  }
+}

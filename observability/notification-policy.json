@@ -1,0 +1,30 @@
+{
+  "receiver": "ntfy-wf-proxy",
+  "group_by": ["alertname", "severity"],
+  "group_wait": "30s",
+  "group_interval": "5m",
+  "repeat_interval": "24h",
+  "routes": [
+    {
+      "receiver": "ntfy-wf-proxy",
+      "object_matchers": [
+        ["severity", "=", "critical"]
+      ],
+      "repeat_interval": "4h"
+    },
+    {
+      "receiver": "ntfy-wf-proxy",
+      "object_matchers": [
+        ["severity", "=", "warning"]
+      ],
+      "repeat_interval": "12h"
+    },
+    {
+      "receiver": "ntfy-wf-proxy",
+      "object_matchers": [
+        ["severity", "=", "info"]
+      ],
+      "repeat_interval": "24h"
+    }
+  ]
+}
