@@ -320,6 +320,107 @@ if command -v duckdb >/dev/null 2>&1; then
   assert_contains "$out" $'cnt\n0' "real duckdb: empty bucket count should be 0"
 
   pass "real duckdb end-to-end compaction, deduplication, and empty-glob tests"
+
+  # -------------------------------------------------------------------------
+  # 3. Real DuckDB tests for all 10 product analytics SQL views (analytics/sql/01..10)
+  # -------------------------------------------------------------------------
+  data_views="${tmp_dir}/data_views"
+  old_day="$(date -u -d '45 days ago' +%Y-%m-%d)"
+  day_m3="$(date -u -d '3 days ago' +%Y-%m-%d)"
+  day_m2="$(date -u -d '2 days ago' +%Y-%m-%d)"
+  day_m1="$(date -u -d '1 day ago' +%Y-%m-%d)"
+  cur_hour="$(date -u +%H)"
+
+  # Historical day (45 days ago): dev_hist (ya-watchface, fenix6, v1.0) and dev_ret (ya-watchface, null device/ver)
+  write_gz_fixture "${data_views}/raw/dt=${old_day}/1.ndjson.gz" \
+    '{"request_id":"h1","request_time":"'"${old_day}"'T10:00:00.000Z","device_id":"dev_hist","app_name":null,"device_name":"fenix6","face_version":"1.0.0","framework_version":"4.0","ciq_version":"4.0","lat":48.14,"lon":11.58,"location_display_name":"Munich, Germany","locality_name":"Munich","country_name":"Germany","country_code":"DEU","weather_provider_requested":"OpenWeather","weather_provider":"OpenWeather","icon":"clear-day","temperature":10.0,"temperature_high":null,"temperature_low":null,"wind_speed":2.0,"precip_probability":null,"humidity":0.5,"pressure":1012.0,"base_currency":"USD","target_currency":"EUR","exchange_rate":0.91,"exchange_provider":"Frankfurter","http_status":200,"duration_ms":30,"location_source":"remote","weather_source":"remote","exchange_source":"remote"}' \
+    '{"request_id":"h2","request_time":"'"${old_day}"'T11:00:00.000Z","device_id":"dev_ret","app_name":null,"device_name":null,"face_version":null,"framework_version":null,"ciq_version":null,"lat":52.52,"lon":13.40,"location_display_name":"Berlin, Germany","locality_name":"Berlin","country_name":"Germany","country_code":"DEU","weather_provider_requested":"AppleDarkSky","weather_provider":"AppleDarkSky","icon":"cloudy","temperature":8.0,"temperature_high":10.0,"temperature_low":5.0,"wind_speed":4.0,"precip_probability":0.2,"humidity":0.7,"pressure":1010.0,"base_currency":null,"target_currency":null,"exchange_rate":null,"exchange_provider":null,"http_status":200,"duration_ms":25,"location_source":"cache","weather_source":"cache","exchange_source":"skipped"}'
+
+  # day_m3: dev_new1 (ya-watchface) + "unknown" placeholder (twf)
+  write_gz_fixture "${data_views}/raw/dt=${day_m3}/1.ndjson.gz" \
+    '{"request_id":"m3a","request_time":"'"${day_m3}"'T08:15:00.000Z","device_id":"dev_new1","app_name":null,"device_name":"fenix7","face_version":"2.0.0","framework_version":"4.0","ciq_version":"4.2","lat":52.50,"lon":13.40,"location_display_name":"Berlin, Germany","locality_name":"Berlin","country_name":"Germany","country_code":"DEU","weather_provider_requested":"OpenWeather","weather_provider":"OpenWeather","icon":"clear-day","temperature":12.0,"temperature_high":null,"temperature_low":null,"wind_speed":3.0,"precip_probability":null,"humidity":0.6,"pressure":1015.0,"base_currency":"USD","target_currency":"EUR","exchange_rate":0.92,"exchange_provider":"TwelveData","http_status":200,"duration_ms":40,"location_source":"cache","weather_source":"remote","exchange_source":"cache"}' \
+    '{"request_id":"m3b","request_time":"'"${day_m3}"'T08:45:00.000Z","device_id":"unknown","app_name":"twf","device_name":"epix2","face_version":"3.0.0","framework_version":"4.0","ciq_version":"4.2","lat":51.51,"lon":-0.13,"location_display_name":"London, United Kingdom","locality_name":"London","country_name":"United Kingdom","country_code":"GBR","weather_provider_requested":"AppleDarkSky","weather_provider":"AppleDarkSky","icon":"rain","temperature":9.0,"temperature_high":11.0,"temperature_low":6.0,"wind_speed":5.0,"precip_probability":0.8,"humidity":0.85,"pressure":1005.0,"base_currency":"GBP","target_currency":"USD","exchange_rate":1.27,"exchange_provider":"Frankfurter","http_status":200,"duration_ms":55,"location_source":"remote","weather_source":"stale","exchange_source":"remote"}'
+
+  # day_m2: ONLY returning device dev_ret (zero new devices -> must NOT be dropped!)
+  write_gz_fixture "${data_views}/raw/dt=${day_m2}/1.ndjson.gz" \
+    '{"request_id":"m2a","request_time":"'"${day_m2}"'T12:00:00.000Z","device_id":"dev_ret","app_name":null,"device_name":null,"face_version":null,"framework_version":null,"ciq_version":null,"lat":52.54,"lon":13.42,"location_display_name":"Berlin, Germany","locality_name":"Berlin","country_name":"Germany","country_code":"DEU","weather_provider_requested":null,"weather_provider":null,"icon":null,"temperature":null,"temperature_high":null,"temperature_low":null,"wind_speed":null,"precip_probability":null,"humidity":null,"pressure":null,"base_currency":null,"target_currency":null,"exchange_rate":null,"exchange_provider":null,"http_status":200,"duration_ms":10,"location_source":"cache","weather_source":"skipped","exchange_source":"skipped"}'
+
+  # day_m1: dev_new2 (twf, null location_display_name)
+  write_gz_fixture "${data_views}/raw/dt=${day_m1}/1.ndjson.gz" \
+    '{"request_id":"m1a","request_time":"'"${day_m1}"'T14:00:00.000Z","device_id":"dev_new2","app_name":"twf","device_name":"epix2","face_version":"3.0.0","framework_version":"4.0","ciq_version":"4.2","lat":null,"lon":null,"location_display_name":null,"locality_name":null,"country_name":null,"country_code":null,"weather_provider_requested":null,"weather_provider":null,"icon":null,"temperature":null,"temperature_high":null,"temperature_low":null,"wind_speed":null,"precip_probability":null,"humidity":null,"pressure":null,"base_currency":"USD","target_currency":"EUR","exchange_rate":0.92,"exchange_provider":"TwelveData","http_status":200,"duration_ms":18,"location_source":"skipped","weather_source":"skipped","exchange_source":"cache"}'
+
+  # today_utc: dev_today_new (new today, current incomplete UTC hour) + dev_ret (returning today, current incomplete UTC hour)
+  write_gz_fixture "${data_views}/raw/dt=${today_utc}/1.ndjson.gz" \
+    '{"request_id":"t1","request_time":"'"${today_utc}T${cur_hour}"':01:00.000Z","device_id":"dev_today_new","app_name":null,"device_name":"fenix7","face_version":"2.0.0","framework_version":"4.0","ciq_version":"4.2","lat":52.52,"lon":13.40,"location_display_name":"Berlin, Germany","locality_name":"Berlin","country_name":"Germany","country_code":"DEU","weather_provider_requested":"OpenWeather","weather_provider":"OpenWeather","icon":"clear-day","temperature":11.0,"temperature_high":null,"temperature_low":null,"wind_speed":2.0,"precip_probability":null,"humidity":0.5,"pressure":1016.0,"base_currency":null,"target_currency":null,"exchange_rate":null,"exchange_provider":null,"http_status":200,"duration_ms":20,"location_source":"cache","weather_source":"cache","exchange_source":"skipped"}' \
+    '{"request_id":"t2","request_time":"'"${today_utc}T${cur_hour}"':02:00.000Z","device_id":"dev_ret","app_name":null,"device_name":null,"face_version":null,"framework_version":null,"ciq_version":null,"lat":52.52,"lon":13.40,"location_display_name":"Berlin, Germany","locality_name":"Berlin","country_name":"Germany","country_code":"DEU","weather_provider_requested":null,"weather_provider":null,"icon":null,"temperature":null,"temperature_high":null,"temperature_low":null,"wind_speed":null,"precip_probability":null,"humidity":null,"pressure":null,"base_currency":null,"target_currency":null,"exchange_rate":null,"exchange_provider":null,"http_status":200,"duration_ms":12,"location_source":"cache","weather_source":"skipped","exchange_source":"skipped"}'
+
+  # 01_uniq_devices_month: day_m2 has 0 new, 1 old, 1 total (not dropped!); day_m3 has 2 new (incl "unknown"), 0 old; today excluded
+  out_01="$( "$report_sh" 01_uniq_devices_month --local-dir "$data_views" --csv )"
+  assert_contains "$out_01" "${day_m3},2,0,2" "01: day_m3 should count dev_new1 + unknown as 2 new"
+  assert_contains "$out_01" "${day_m2},0,1,1" "01: zero-new day_m2 must not be dropped"
+  assert_contains "$out_01" "${day_m1},1,0,1" "01: day_m1 should have 1 new"
+  assert_not_contains "$out_01" "${today_utc}," "01: today UTC must be excluded from closed days"
+  assert_not_contains "$out_01" "${old_day}," "01: >30d old day must be excluded"
+
+  # 02_uniq_devices_today: 1 new (dev_today_new), 1 old (dev_ret), 2 total
+  out_02="$( "$report_sh" 02_uniq_devices_today --local-dir "$data_views" --csv )"
+  assert_contains "$out_02" $'New,Old,Total\n1,1,2' "02: today should have 1 New, 1 Old, 2 Total"
+
+  # 03_uniq_devices_hourly: includes completed hours (day_m3 08:00 has 2 devices), excludes current incomplete UTC hour
+  out_03="$( "$report_sh" 03_uniq_devices_hourly --local-dir "$data_views" --from "$day_m3" --to "$today_utc" --csv )"
+  assert_contains "$out_03" "${day_m3} 08:00:00,2" "03: day_m3 08:00 UTC should have 2 distinct devices"
+  assert_not_contains "$out_03" "${today_utc} ${cur_hour}:00:00" "03: current incomplete UTC hour must be excluded"
+
+  # 04_devices_range vs 05_devices_total: fenix6 only in all-time; null device_name -> nil
+  out_04="$( "$report_sh" 04_devices_range --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --csv )"
+  assert_contains "$out_04" "epix2,2" "04: epix2 should have 2 devices in range"
+  assert_contains "$out_04" "nil,1" "04: null device_name should map to nil"
+  assert_not_contains "$out_04" "fenix6" "04: historical fenix6 must be excluded from range"
+
+  out_05="$( "$report_sh" 05_devices_total --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --csv )"
+  assert_contains "$out_05" "fenix6,1" "05: all-time devices must include historical fenix6"
+  assert_contains "$out_05" "nil,1" "05: null device_name should map to nil"
+
+  # 06_versions_range vs 07_versions_total: 1.0.0 only in all-time; null face_version -> nil
+  out_06="$( "$report_sh" 06_versions_range --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --csv )"
+  assert_contains "$out_06" "3.0.0,2" "06: version 3.0.0 should have 2 devices in range"
+  assert_contains "$out_06" "nil,1" "06: null face_version should map to nil"
+  assert_not_contains "$out_06" "1.0.0" "06: historical 1.0.0 must be excluded from range"
+
+  out_07="$( "$report_sh" 07_versions_total --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --csv )"
+  assert_contains "$out_07" "1.0.0,1" "07: all-time versions must include historical 1.0.0"
+
+  # 08_locations_range: Berlin (2 devices: dev_new1 + dev_ret, avg_lat=52.52, avg_lon=13.41), London (1 device)
+  out_08="$( "$report_sh" 08_locations_range --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --csv )"
+  assert_contains "$out_08" '"Berlin, Germany",DEU,2,52.52,13.41' "08: Berlin should aggregate 2 devices with avg lat/lon"
+  assert_contains "$out_08" '"London, United Kingdom",GBR,1,51.51,-0.13' "08: London should have 1 device"
+
+  # 09_countries_range: DEU=2, GBR=1
+  out_09="$( "$report_sh" 09_countries_range --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --csv )"
+  assert_contains "$out_09" "DEU,Germany,2" "09: DEU should have 2 devices in range"
+  assert_contains "$out_09" "GBR,United Kingdom,1" "09: GBR should have 1 device in range"
+
+  # 10_apps_and_sources: NULL app_name -> ya-watchface, range vs total devices, providers & sources
+  out_10="$( "$report_sh" 10_apps_and_sources --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --csv )"
+  assert_contains "$out_10" "app,ya-watchface,ya-watchface,2,2,4" "10: ya-watchface should have 2 range reqs/devices and 4 total devices"
+  assert_contains "$out_10" "app,twf,twf,2,2,2" "10: twf should have 2 range/total devices"
+  assert_contains "$out_10" "weather_provider,twf,AppleDarkSky,1,1,1" "10: twf AppleDarkSky weather provider breakdown"
+  assert_contains "$out_10" "exchange_provider,twf,TwelveData,1,1,1" "10: twf TwelveData exchange provider breakdown"
+  assert_contains "$out_10" "weather_source,twf,stale,1,1,1" "10: weather_source stale provenance breakdown"
+
+  # --app twf filtering excludes ya-watchface rows
+  out_twf="$( "$report_sh" 04_devices_range --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --app twf --csv )"
+  assert_contains "$out_twf" "epix2,2" "--app twf should keep epix2"
+  assert_not_contains "$out_twf" "fenix7" "--app twf must exclude ya-watchface fenix7"
+  assert_not_contains "$out_twf" "nil" "--app twf must exclude ya-watchface nil"
+
+  # Running `all` 10 views on both populated and empty buckets succeeds cleanly
+  out_all="$( "$report_sh" all --local-dir "$data_views" --from "$day_m3" --to "$day_m1" )"
+  assert_contains "$out_all" "=== 01_uniq_devices_month ===" "all should render view 01"
+  assert_contains "$out_all" "=== 10_apps_and_sources ===" "all should render view 10"
+  "$report_sh" all --local-dir "$empty_real" --from "$day_m3" --to "$day_m1" >/dev/null
+
+  pass "real duckdb all 10 product analytics SQL views (01..10)"
 else
   echo "SKIP: duckdb CLI not installed; ran offline contract tests only"
 fi

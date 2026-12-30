@@ -306,6 +306,7 @@ WHERE FALSE"
 
   cat <<EOF
 .output /dev/null
+SET TimeZone = 'UTC';
 ${s3_prelude}
 CREATE TEMP VIEW report_params AS
 SELECT
