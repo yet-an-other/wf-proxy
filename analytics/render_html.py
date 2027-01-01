@@ -337,14 +337,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </header>
 
+  <p class="card-sub">App/device pairs count each Device ID once per App Name. Distinct Device IDs count once across apps.
+    Missing App Names default to ya-watchface. Both counts include shared placeholders.</p>
   <section class="kpis" id="kpis"></section>
 
   <div class="grid-2">
     <section class="card">
       <div class="card-head">
         <div>
-          <h2 class="card-title">Daily Unique Watches (Last 30 Closed UTC Days)</h2>
-          <div class="card-sub">First-seen lifetime New vs returning Old</div>
+          <h2 class="card-title">Daily App/Device Pairs (Last 30 Closed UTC Days)</h2>
+          <div class="card-sub">New pairs first appeared that day. Old pairs appeared earlier.</div>
         </div>
         <div class="legend">
           <span><i class="swatch" style="background:var(--accent)"></i>Old</span>
@@ -376,7 +378,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="card-sub">Full archive across migrated Postgres history and live S3 events</div>
       </div>
       <div class="seg" id="monthly-mode">
-        <button data-mode="watches" class="active">Unique Watches</button>
+        <button data-mode="watches" class="active">App/Device Pairs</button>
         <button data-mode="requests">Requests</button>
       </div>
     </div>
@@ -386,7 +388,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <section class="card">
     <div class="card-head">
       <div>
-        <h2 class="card-title">Hourly Active Watches (Range, UTC)</h2>
+        <h2 class="card-title">Hourly Distinct Device IDs (Range, UTC)</h2>
         <div class="card-sub">Completed UTC hours only</div>
       </div>
     </div>
@@ -397,7 +399,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <section class="card">
       <div class="card-head">
         <div>
-          <h2 class="card-title">Watch Locations Map (Range)</h2>
+          <h2 class="card-title">Distinct Device IDs by Location (Range)</h2>
           <div class="card-sub">Scroll or double-click to zoom, drag to pan &middot; 0.01&deg; rounded</div>
         </div>
         <div class="map-controls">
@@ -413,7 +415,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <section class="card">
       <div class="card-head">
         <div>
-          <h2 class="card-title">Top Countries (Range)</h2>
+          <h2 class="card-title">Top Countries by Distinct Device IDs (Range)</h2>
           <div class="card-sub">Post-cutover Country Code &amp; Country Name</div>
         </div>
       </div>
@@ -424,7 +426,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="grid-2">
     <section class="card">
       <div class="card-head">
-        <h2 class="card-title">Device Models</h2>
+        <h2 class="card-title">Distinct Device IDs by Model</h2>
         <div class="seg" id="dev-mode">
           <button data-mode="range" class="active">Range</button>
           <button data-mode="total">All-Time</button>
@@ -439,7 +441,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <section class="card">
       <div class="card-head">
-        <h2 class="card-title">Watch Face Versions</h2>
+        <h2 class="card-title">Distinct Device IDs by Watch Face Version</h2>
         <div class="seg" id="ver-mode">
           <button data-mode="range" class="active">Range</button>
           <button data-mode="total">All-Time</button>
@@ -471,7 +473,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="card-head">
         <div>
           <h2 class="card-title">Top FX Currency Pairs (Range)</h2>
-          <div class="card-sub">Distinct watches and requests per pair</div>
+          <div class="card-sub">Distinct Device IDs and requests per currency pair</div>
         </div>
       </div>
       <div id="chart-fx"></div>
@@ -482,7 +484,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="card-head">
       <div>
         <h2 class="card-title">Apps, Providers &amp; Section Sources</h2>
-        <div class="card-sub">Range requests and distinct watches (cache / remote / stale / skipped / error / legacy)</div>
+        <div class="card-sub">Range requests (cache / remote / stale / skipped / error / legacy)</div>
       </div>
     </div>
     <div class="src-grid" id="sources-grid"></div>
@@ -539,7 +541,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `<span>Generated: ${esc(m.generated_at_utc)}</span>` +
       `<span>Source: ${esc(m.source_label)}</span>`;
     document.getElementById("footer-line").textContent =
-      `Generated from aggregated Watch Usage Events (${m.source_label}). No Device IDs are included in this report.`;
+      `Generated from aggregated Watch Usage Events (${m.source_label}). No raw Device IDs are included in this report.`;
   }
 
   function renderKPIs(slice) {
@@ -560,9 +562,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const err5xx = traffic.reduce((a, d) => a + Number(d.errors_5xx || 0), 0);
 
     const cards = [
-      { label: "Today (UTC)", val: num(today.Total), sub: `${num(today.New)} new · ${num(today.Old)} returning` },
-      { label: "Active in Range", val: num(sum.range_devices), sub: `${num(sum.range_requests)} requests` },
-      { label: "All-Time Watches", val: num(sum.total_devices), sub: `${num(sum.total_requests)} total requests` },
+      { label: "App/Device Pairs Today (UTC)", val: num(today.Total), sub: `${num(today.New)} new · ${num(today.Old)} returning` },
+      { label: "Device IDs in Range", val: num(sum.range_devices), sub: `${num(sum.range_requests)} requests` },
+      { label: "All-Time Device IDs", val: num(sum.total_devices), sub: `${num(sum.total_requests)} total requests` },
       { label: "Post-Cutover Cache Hit", val: cachePct, sub: liveReqs > 0 ? `${num(cacheReqs)} / ${num(liveReqs)} section calls` : "no post-cutover traffic" },
       { label: "Latest p95 Latency", val: latestLat ? `${num(latestLat.p95_ms)} ms` : "n/a", sub: latestLat ? `p50 ${num(latestLat.p50_ms)} ms · ${num(err5xx)} 5xx in range` : "post-cutover only" },
     ];
@@ -600,7 +602,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const x = padL + i * step + (step - bw) / 2;
       const hOld = (oldV / maxV) * ch, hNew = (newV / maxV) * ch;
       const yOld = padT + ch - hOld, yNew = yOld - hNew;
-      const tipTxt = extraTipFn ? extraTipFn(r) : `${r[labelKey]}: ${num(totV)} total (${num(newV)} new, ${num(oldV)} old)`;
+      const tipTxt = extraTipFn ? extraTipFn(r) : `${r[labelKey]}: ${num(totV)} app/device pairs (${num(newV)} new, ${num(oldV)} old)`;
       bars += `<g data-tip="${esc(tipTxt)}">` +
         `<rect x="${x.toFixed(1)}" y="${yOld.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(0, hOld).toFixed(1)}" fill="var(--accent)" rx="1"/>` +
         `<rect x="${x.toFixed(1)}" y="${yNew.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(0, hNew).toFixed(1)}" fill="var(--green)" rx="1"/>` +
@@ -645,7 +647,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const h = (reqs / maxR) * ch;
       const latTxt = r.p95_ms != null ? ` · p50 ${num(r.p50_ms)}ms / p95 ${num(r.p95_ms)}ms` : "";
       const errTxt = Number(r.errors_5xx || 0) > 0 ? ` · ${num(r.errors_5xx)} 5xx` : "";
-      const tipTxt = `${r.dt}: ${num(reqs)} reqs (${num(r.devices)} watches)${latTxt}${errTxt}`;
+      const tipTxt = `${r.dt}: ${num(reqs)} reqs (${num(r.devices)} distinct Device IDs)${latTxt}${errTxt}`;
       bars += `<g data-tip="${esc(tipTxt)}">` +
         `<rect x="${x.toFixed(1)}" y="${(padT + ch - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(0, h).toFixed(1)}" fill="var(--purple)" fill-opacity="0.78" rx="1"/>` +
         `<rect x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${ch}" fill="transparent"/>` +
@@ -669,7 +671,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     if (!rows.length) { el.innerHTML = `<div class="empty">No monthly history in this slice.</div>`; return; }
     if (state.monthlyMode === "watches") {
       renderStackedBars("chart-monthly", rows, "month_utc", "Old", "New", "Total",
-        (r) => `${r.month_utc}: ${num(r.Total)} watches (${num(r.New)} new, ${num(r.Old)} old) · ${num(r.requests)} reqs`);
+        (r) => `${r.month_utc}: ${num(r.Total)} app/device pairs (${num(r.New)} new, ${num(r.Old)} old) · ${num(r.requests)} reqs`);
       return;
     }
     const W = 1280, H = 240, padL = 64, padR = 16, padT = 14, padB = 34;
@@ -690,7 +692,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const v = Number(r.requests || 0);
       const x = padL + i * step + (step - bw) / 2;
       const h = (v / maxV) * ch;
-      const tipTxt = `${r.month_utc}: ${num(v)} requests (${num(r.Total)} watches)`;
+      const tipTxt = `${r.month_utc}: ${num(v)} requests (${num(r.Total)} app/device pairs)`;
       bars += `<g data-tip="${esc(tipTxt)}">` +
         `<rect x="${x.toFixed(1)}" y="${(padT + ch - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(0, h).toFixed(1)}" fill="var(--purple)" rx="1"/>` +
         `<rect x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${ch}" fill="transparent"/>` +
@@ -730,7 +732,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (i % labelEvery === 0 || i === rows.length - 1) {
         labels += `<text class="axis-text" x="${x.toFixed(1)}" y="${H - 8}" text-anchor="middle">${esc(String(r.hour_utc).slice(5, 16))}</text>`;
       }
-      hits += `<rect x="${(x - hitW / 2).toFixed(1)}" y="${padT}" width="${hitW.toFixed(1)}" height="${ch}" fill="transparent" data-tip="${esc(r.hour_utc + ' UTC: ' + num(r.devices) + ' watches')}"/>`;
+      hits += `<rect x="${(x - hitW / 2).toFixed(1)}" y="${padT}" width="${hitW.toFixed(1)}" height="${ch}" fill="transparent" data-tip="${esc(r.hour_utc + ' UTC: ' + num(r.devices) + ' distinct Device IDs')}"/>`;
     });
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${grid}` +
       `<polygon points="${areaPts}" fill="var(--accent-soft)"/>` +
@@ -794,7 +796,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (y < 0 || y > MAP_H) continue;
       const rad = 2.6 + Math.sqrt(d / maxD) * 11;
       const cc = r.country_code ? ` (${r.country_code})` : "";
-      const tipTxt = `${r.location_display_name}${cc}: ${num(d)} watch${d === 1 ? "" : "es"} (${lat.toFixed(2)}, ${lon.toFixed(2)})`;
+      const tipTxt = `${r.location_display_name}${cc}: ${num(d)} distinct Device ID${d === 1 ? "" : "s"} (${lat.toFixed(2)}, ${lon.toFixed(2)})`;
       dots += `<circle class="map-dot" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${rad.toFixed(1)}" data-base-r="${rad.toFixed(2)}" data-tip="${esc(tipTxt)}"/>`;
     }
     el.innerHTML = `<svg class="map-svg" viewBox="0 0 ${MAP_W} ${MAP_H}">` +
@@ -915,22 +917,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const devRows = slice[state.devMode === "range" ? "04_devices_range" : "05_devices_total"] || [];
     renderHBarList("chart-devices", devRows, (r) => r.device_name, "devices", 10);
-    renderTable("tbl-devices", [{ key: "device_name", label: "Device Model" }, { key: "devices", label: "Watches", num: true, fmt: num }], devRows, state.devFilter);
+    renderTable("tbl-devices", [{ key: "device_name", label: "Device Model" }, { key: "devices", label: "Distinct Device IDs", num: true, fmt: num }], devRows, state.devFilter);
 
     const verRows = slice[state.verMode === "range" ? "06_versions_range" : "07_versions_total"] || [];
     renderHBarList("chart-versions", verRows, (r) => r.face_version, "devices", 10);
-    renderTable("tbl-versions", [{ key: "face_version", label: "Version" }, { key: "devices", label: "Watches", num: true, fmt: num }], verRows, state.verFilter);
+    renderTable("tbl-versions", [{ key: "face_version", label: "Version" }, { key: "devices", label: "Distinct Device IDs", num: true, fmt: num }], verRows, state.verFilter);
 
     renderTable("tbl-locations", [
       { key: "location_display_name", label: "Location Display Name" },
       { key: "country_code", label: "Code" },
-      { key: "devices", label: "Watches", num: true, fmt: num },
+      { key: "devices", label: "Distinct Device IDs", num: true, fmt: num },
       { key: "avg_lat", label: "Lat", num: true },
       { key: "avg_lon", label: "Lon", num: true },
     ], slice["08_locations_range"] || [], state.locFilter);
 
     renderHBarList("chart-fx", slice["12_currency_pairs_range"] || [],
-      (r) => r.pair, "devices", 12, (r) => `${num(r.devices)}w · ${num(r.requests)}r`);
+      (r) => r.pair, "devices", 12, (r) => `${num(r.devices)} IDs · ${num(r.requests)} reqs`);
 
     renderSources(slice["10_apps_and_sources"] || []);
   }

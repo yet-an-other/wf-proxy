@@ -1,27 +1,17 @@
-WITH normalized AS (
+WITH monthly AS (
   SELECT
-    device_id,
-    COALESCE(app_name, 'ya-watchface') AS app,
-    date_trunc('month', request_time::TIMESTAMP)::DATE AS month_utc
-  FROM events
-),
-first_seen AS (
-  SELECT
-    device_id,
-    app,
-    MIN(month_utc) AS first_seen_month
-  FROM normalized
-  GROUP BY device_id, app
+    date_trunc('month', dt) AS month_start,
+    date_trunc('month', first_seen_date) AS first_seen_month,
+    app_device,
+    requests
+  FROM app_device_days
 )
 SELECT
-  strftime(n.month_utc, '%Y-%m') AS month_utc,
-  COUNT(DISTINCT CASE WHEN n.month_utc = f.first_seen_month THEN (n.device_id, n.app) END) AS "New",
-  COUNT(DISTINCT CASE WHEN n.month_utc > f.first_seen_month THEN (n.device_id, n.app) END) AS "Old",
-  COUNT(DISTINCT (n.device_id, n.app)) AS "Total",
-  COUNT(*) AS requests
-FROM normalized n
-JOIN first_seen f
-  ON n.device_id = f.device_id
- AND n.app = f.app
-GROUP BY n.month_utc
-ORDER BY n.month_utc ASC;
+  strftime(month_start, '%Y-%m') AS month_utc,
+  COUNT(DISTINCT app_device) FILTER (WHERE month_start = first_seen_month) AS "New",
+  COUNT(DISTINCT app_device) FILTER (WHERE month_start > first_seen_month) AS "Old",
+  COUNT(DISTINCT app_device) AS "Total",
+  SUM(requests) AS requests
+FROM monthly
+GROUP BY month_start
+ORDER BY month_start ASC;

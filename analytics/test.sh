@@ -209,7 +209,7 @@ assert_contains "$sql_1c" "read_parquet('${data_1c}/daily/dt=*/events.parquet'" 
 assert_contains "$sql_1c" "UNION ALL BY NAME" "mixed mode should union daily/ and uncompacted raw/"
 assert_contains "$sql_1c" "raw/dt=2025-01-03/*.ndjson.gz" "mixed mode should include uncompacted raw/ date"
 assert_not_contains "$sql_1c" "raw/dt=2025-01-01" "mixed mode must exclude raw/ date already in daily/"
-assert_contains "$sql_1c" "COALESCE(app_name, 'ya-watchface') = 'twf'" "--app twf filter should be applied"
+assert_contains "$sql_1c" "report_app(app_name) = 'twf'" "--app twf filter should be applied"
 assert_contains "$sql_1c" "DATE '2025-01-01' AS from_date" "--from should populate report_params"
 assert_contains "$sql_1c" "DATE '2025-01-03' AS to_date" "--to should populate report_params"
 pass "report.sh mixed daily/+raw/ deduplication and CLI flags"
@@ -529,6 +529,48 @@ assert set(data["slices"].keys()) == {"all", "ya-watchface", "twf"}
 assert len(data["slices"]["all"]["08_locations_range"]) >= 2
 assert len(data["slices"]["twf"]["04_devices_range"]) >= 1
 ' "$html_out"
+
+  # The same placeholder counts once per app in 01/02/11, once across apps in ID counts.
+  pair_data="${tmp_dir}/pair_data"
+  write_gz_fixture "${pair_data}/raw/dt=${old_day}/1.ndjson.gz" \
+    "$(make_event_json p1 "${old_day}T08:00:00.000Z" unknown null)"
+  write_gz_fixture "${pair_data}/raw/dt=${day_m1}/1.ndjson.gz" \
+    "$(make_event_json p2 "${day_m1}T08:00:00.000Z" unknown '"ya-watchface"')"
+  write_gz_fixture "${pair_data}/raw/dt=${today_utc}/1.ndjson.gz" \
+    "$(make_event_json p3 "${today_utc}T00:00:00.000Z" unknown null)" \
+    "$(make_event_json p4 "${today_utc}T00:01:00.000Z" unknown '"twf"')" \
+    "$(make_event_json p5 "${today_utc}T00:02:00.000Z" unknown '"twf"')"
+  python3 - "$report_sh" "$pair_data" "$today_utc" "$day_m1" <<'PY'
+import csv, json, re, subprocess, sys
+from pathlib import Path
+
+report, root, today, yesterday = sys.argv[1:]
+args = [report, "--local-dir", root, "--from", today, "--to", today]
+page = Path(root) / "pairs.html"
+subprocess.check_call(args + ["--app", "twf", "--html", page], stdout=subprocess.DEVNULL)
+html = page.read_text(encoding="utf-8")
+slices = json.loads(re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html, re.S)[1])["slices"]
+for app, data in slices.items():
+    for view in ("01_uniq_devices_month", "02_uniq_devices_today", "11_monthly_history"):
+        out = subprocess.check_output(args + [view, "--csv", "--app", app], text=True)
+        expected = [{k: str(v) for k, v in row.items()} for row in data[view]]
+        assert list(csv.DictReader(out.splitlines())) == expected, (app, view, out, expected)
+
+all_apps = slices["all"]
+assert all_apps["01_uniq_devices_month"] == [dict(dt=yesterday, New=0, Old=1, Total=1)]
+assert all_apps["02_uniq_devices_today"] == [dict(New=1, Old=1, Total=2)]
+assert slices["twf"]["02_uniq_devices_today"] == [dict(New=1, Old=0, Total=1)]
+assert slices["ya-watchface"]["02_uniq_devices_today"] == [dict(New=0, Old=1, Total=1)]
+assert all_apps["11_monthly_history"][-1] == dict(month_utc=today[:7], New=1, Old=1, Total=2,
+                                               requests=3 + (yesterday[:7] == today[:7]))
+assert all_apps["summary"]["range_devices"] == all_apps["summary"]["total_devices"] == 1
+assert all_apps["13_daily_traffic_range"][0]["devices"] == 1
+for label in ("App/Device Pairs Today (UTC)", "Device IDs in Range", "All-Time Device IDs",
+              "Daily App/Device Pairs", "Hourly Distinct Device IDs", "App Name", "shared placeholders"):
+    assert label in html, label
+assert "All-Time Watches" not in html
+PY
+  pass "app/device pairs vs distinct Device IDs across days, months and HTML app slices"
 
   # Empty bucket HTML must also succeed cleanly
   html_empty="${tmp_dir}/empty.html"

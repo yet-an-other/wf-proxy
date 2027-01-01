@@ -268,6 +268,19 @@ if [[ "${#uncompacted_raw_globs[@]}" -gt 0 ]]; then
   has_uncompacted_raw=true
 fi
 
+# Count active app/device pairs per UTC day before applying any date filter.
+app_device_days="WITH daily AS (
+  SELECT
+    request_time::DATE AS dt,
+    struct_pack(app := report_app(app_name), device_id := device_id) AS app_device,
+    COUNT(*) AS requests
+  FROM events
+  WHERE device_id IS NOT NULL
+  GROUP BY ALL
+)
+SELECT *, MIN(dt) OVER (PARTITION BY app_device) AS first_seen_date
+FROM daily;"
+
 build_events_view_sql() {
   local s3_prelude=""
   if [[ -z "$local_dir" ]]; then
@@ -337,13 +350,14 @@ WHERE FALSE"
 
   local app_where=""
   if [[ "$app_filter" != "all" ]]; then
-    app_where="WHERE COALESCE(app_name, 'ya-watchface') = $(sql_quote "$app_filter")"
+    app_where="WHERE report_app(app_name) = $(sql_quote "$app_filter")"
   fi
 
   cat <<EOF
 .output /dev/null
 SET TimeZone = 'UTC';
 ${s3_prelude}
+CREATE TEMP MACRO report_app(name) AS COALESCE(name, 'ya-watchface');
 CREATE TEMP VIEW report_params AS
 SELECT
   DATE $(sql_quote "$from_date") AS from_date,
@@ -356,6 +370,7 @@ ${base_select};
 CREATE TEMP VIEW events AS
 SELECT * FROM events_all
 ${app_where};
+
 .output
 EOF
 }
@@ -419,15 +434,21 @@ SELECT
   http_status,
   duration_ms
 FROM events_all;
+
+CREATE OR REPLACE TEMP VIEW events AS SELECT * FROM base_events;
 EOF
+    printf 'CREATE TEMP TABLE base_app_device_days AS %s\n' "$app_device_days"
     for slice in all ya-watchface twf; do
       mkdir -p "${tmp_work}/${slice}"
-      if [[ "$slice" == "all" ]]; then
-        printf 'CREATE OR REPLACE TEMP VIEW events AS SELECT * FROM base_events;\n'
-      else
-        printf "CREATE OR REPLACE TEMP VIEW events AS SELECT * FROM base_events WHERE COALESCE(app_name, 'ya-watchface') = %s;\n" "$(sql_quote "$slice")"
+      event_filter=""
+      pair_filter=""
+      if [[ "$slice" != "all" ]]; then
+        event_filter="WHERE report_app(app_name) = $(sql_quote "$slice")"
+        pair_filter="WHERE app_device.app = $(sql_quote "$slice")"
       fi
       cat <<EOF
+CREATE OR REPLACE TEMP VIEW events AS SELECT * FROM base_events ${event_filter};
+CREATE OR REPLACE TEMP VIEW app_device_days AS SELECT * FROM base_app_device_days ${pair_filter};
 COPY (
   SELECT
     COUNT(*) AS total_requests,
@@ -479,5 +500,12 @@ for sql_file in "${sql_files[@]}"; do
   if [[ "${#sql_files[@]}" -gt 1 && "$csv_mode" == false ]]; then
     printf '\n=== %s ===\n' "$(basename "$sql_file" .sql)"
   fi
-  { printf '%s\n' "$prelude_sql"; cat "$sql_file"; } | "$duckdb_bin" "${duckdb_args[@]}"
+  {
+    printf '%s\n' "$prelude_sql"
+    case "${sql_file##*/}" in
+      01_uniq_devices_month.sql|02_uniq_devices_today.sql|11_monthly_history.sql)
+        printf 'CREATE TEMP VIEW app_device_days AS %s\n' "$app_device_days" ;;
+    esac
+    cat "$sql_file"
+  } | "$duckdb_bin" "${duckdb_args[@]}"
 done

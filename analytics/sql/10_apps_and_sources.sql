@@ -1,7 +1,7 @@
 WITH scoped AS (
   SELECT
     device_id,
-    COALESCE(app_name, 'ya-watchface') AS app,
+    report_app(app_name) AS app,
     COALESCE(weather_provider, 'none') AS weather_provider,
     COALESCE(exchange_provider, 'none') AS exchange_provider,
     location_source,
