@@ -39,215 +39,125 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-sql_quote() {
-  printf "'%s'" "${1//\'/\'\'}"
-}
-
-require_cmd() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    echo "error: required command not found: $1" >&2
-    exit 1
-  fi
-}
-
-run_aws() {
-  if [[ -n "$aws_profile" ]]; then
-    # Unset ambient write-only AWS_ACCESS_KEY_ID/SECRET (e.g. from .env.local) so the profile wins.
-    env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
-      AWS_PROFILE="$aws_profile" "$aws_bin" "$@"
-  else
-    "$aws_bin" "$@"
-  fi
-}
-
-build_s3_prelude() {
-  local creds key_id="" secret_key="" session_token="" line
-  creds="$(run_aws configure export-credentials --format env-no-export)" || {
-    echo "error: failed to export AWS credentials (profile=${aws_profile:-default})" >&2
-    exit 1
-  }
-  while IFS= read -r line; do
-    case "$line" in
-      AWS_ACCESS_KEY_ID=*) key_id="${line#*=}" ;;
-      AWS_SECRET_ACCESS_KEY=*) secret_key="${line#*=}" ;;
-      AWS_SESSION_TOKEN=*) session_token="${line#*=}" ;;
-    esac
-  done <<< "$creds"
-  if [[ -z "$key_id" || -z "$secret_key" ]]; then
-    echo "error: AWS credentials missing KEY_ID or SECRET (profile=${aws_profile:-default})" >&2
-    exit 1
-  fi
-  local token_clause=""
-  if [[ -n "$session_token" ]]; then
-    token_clause=", SESSION_TOKEN $(sql_quote "$session_token")"
-  fi
-  printf "LOAD httpfs;\nCREATE SECRET (TYPE s3, PROVIDER config, KEY_ID %s, SECRET %s%s, REGION 'eu-central-1');\n" \
-    "$(sql_quote "$key_id")" "$(sql_quote "$secret_key")" "$token_clause"
-}
-
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=analytics/partitions.sh
+source "$script_dir/partitions.sh"
 require_cmd "$duckdb_bin"
-if [[ -z "$local_dir" ]]; then
-  require_cmd "$aws_bin"
-  if [[ ! "$bucket" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    echo "error: invalid S3 bucket name: $bucket" >&2
-    exit 1
-  fi
-  if [[ -z "$aws_profile" ]]; then
-    if "$aws_bin" configure list-profiles 2>/dev/null | grep -Fxq "wf-proxy-events"; then
-      aws_profile="wf-proxy-events"
-    fi
-  fi
-else
-  local_dir="${local_dir%/}"
-fi
 
-# Eligible UTC partitions are strictly older than (now_utc - 30m)::date.
-cutoff_date="$(date -u -d '30 minutes ago' +%Y-%m-%d)"
-
+# Stage on the destination filesystem so readers see only verified Parquet.
 s3_prelude=""
-if [[ -z "$local_dir" ]]; then
+if [[ -n "$local_dir" ]]; then
+  mkdir -p "$local_dir/daily"
+  exec 9< "$local_dir/daily"
+  flock -n 9 || { echo "error: another compaction is running" >&2; exit 1; }
+  work="$(mktemp -d "$local_dir/daily/.compact.XXXXXXXX")"
+else
   s3_prelude="$(build_s3_prelude)"
+  work="$(mktemp -d "${TMPDIR:-/tmp}/wf-compact.XXXXXXXX")"
 fi
+trap 'rm -rf -- "$work"' EXIT
+staged="$work/events.parquet"
 
-list_partitions() {
-  local prefix="$1"
+# The sink never changes a batch under an existing key. Read and retire the
+# same keys, even if a delayed retry arrives while DuckDB is running.
+snapshot_raw() {
+  local prefix="raw/dt=$1/" listing key path
+  raw_keys=()
   if [[ -n "$local_dir" ]]; then
-    local base="${local_dir}/${prefix}"
-    [[ -d "$base" ]] || return 0
-    local dir dt
-    for dir in "${base}"/dt=*; do
-      [[ -d "$dir" ]] || continue
-      dt="${dir##*/dt=}"
-      [[ "$dt" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
-      if [[ "$prefix" == "raw" ]]; then
-        compgen -G "${dir}/*.ndjson.gz" >/dev/null || continue
-      elif [[ "$prefix" == "daily" ]]; then
-        [[ -f "${dir}/events.parquet" ]] || continue
-      fi
-      printf '%s\n' "$dt"
-    done | LC_ALL=C sort -u
+    for path in "$local_dir/$prefix"*.ndjson.gz; do
+      [[ -f "$path" ]] && raw_keys+=("$prefix${path##*/}")
+    done
   else
-    local out
-    out="$(run_aws s3api list-objects-v2 \
-      --bucket "$bucket" \
-      --prefix "${prefix}/" \
-      --delimiter "/" \
-      --query 'CommonPrefixes[].Prefix' \
-      --output text)" || return 1
-    [[ -n "$out" && "$out" != "None" ]] || return 0
-    local item
-    for item in $out; do
-      if [[ "$item" =~ ^${prefix}/dt=([0-9]{4}-[0-9]{2}-[0-9]{2})/$ ]]; then
-        printf '%s\n' "${BASH_REMATCH[1]}"
-      fi
-    done | LC_ALL=C sort -u
+    listing="$(run_aws s3api list-objects-v2 --bucket "$bucket" --prefix "$prefix" \
+      --delimiter / --query 'Contents[].Key' --output text)"
+    while IFS= read -r key; do
+      [[ "$key" == "$prefix"*.ndjson.gz ]] && raw_keys+=("$key")
+    done <<< "${listing//$'\t'/$'\n'}"
+  fi
+  raw_sql=()
+  for key in "${raw_keys[@]}"; do
+    # Reject DuckDB glob characters and AWS shorthand delimiters.
+    if [[ ! "${key#"$prefix"}" =~ ^[a-zA-Z0-9._-]+\.ndjson\.gz$ ]]; then
+      echo "error: invalid raw batch name under $prefix" >&2
+      exit 1
+    fi
+    raw_sql+=("$(sql_quote "$data_root/$key")")
+  done
+}
+
+delete_snapshot() {
+  local key offset objects errors
+  if [[ -n "$local_dir" ]]; then
+    for key in "${raw_keys[@]}"; do
+      rm -- "$local_dir/$key"
+    done
+    rmdir --ignore-fail-on-non-empty "$local_dir/raw/dt=$1"
+  else
+    for ((offset=0; offset<${#raw_keys[@]}; offset+=1000)); do
+      printf -v objects '{Key=%s},' "${raw_keys[@]:offset:1000}"
+      # shellcheck disable=SC2016 # Backticks are JMESPath literals.
+      errors="$(run_aws s3api delete-objects --bucket "$bucket" \
+        --delete "Objects=[${objects%,}],Quiet=true" --query 'length(Errors || `[]`)' --output text)"
+      [[ "$errors" == 0 ]] || { echo "error: failed to delete raw batches for $1" >&2; exit 1; }
+    done
   fi
 }
 
-run_duckdb() {
-  local sql="$1"
-  # Pipe SQL via stdin so S3 credentials never appear in process argv.
-  printf '%s\n' "$sql" | "$duckdb_bin" -batch -noheader -list
-}
-
-raw_list="$(list_partitions "raw")"
-daily_list="$(list_partitions "daily")"
-mapfile -t raw_dts <<< "$raw_list"
-mapfile -t daily_dts <<< "$daily_list"
-
-declare -A daily_set=()
-for dt in "${daily_dts[@]}"; do
-  [[ -n "$dt" ]] && daily_set["$dt"]=1
-done
-
+load_partitions
+cutoff_date="$(date -u -d '30 minutes ago' +%Y-%m-%d)"
 compacted=0
 skipped=0
 failed=0
-
 for dt in "${raw_dts[@]}"; do
-  [[ -n "$dt" ]] || continue
   if [[ ! "$dt" < "$cutoff_date" ]]; then
     skipped=$((skipped + 1))
     continue
   fi
+  snapshot_raw "$dt"
+  [[ ${#raw_keys[@]} -gt 0 ]] || continue
+
+  daily_key="daily/dt=$dt/events.parquet"
+  condition=(--if-none-match '*')
+  merge="SELECT * FROM incoming"
   if [[ -n "${daily_set[$dt]:-}" ]]; then
-    skipped=$((skipped + 1))
-    continue
-  fi
-
-  if [[ -n "$local_dir" ]]; then
-    raw_glob="${local_dir}/raw/dt=${dt}/*.ndjson.gz"
-    daily_dir="${local_dir}/daily/dt=${dt}"
-    daily_parquet="${daily_dir}/events.parquet"
-    mkdir -p "$daily_dir"
-  else
-    raw_glob="s3://${bucket}/raw/dt=${dt}/*.ndjson.gz"
-    daily_parquet="s3://${bucket}/daily/dt=${dt}/events.parquet"
-  fi
-
-  raw_glob_sql="$(sql_quote "$raw_glob")"
-  daily_parquet_sql="$(sql_quote "$daily_parquet")"
-
-  echo "compacting dt=${dt}: ${raw_glob} -> ${daily_parquet}"
-
-  copy_sql="${s3_prelude}
-COPY (
-  SELECT * FROM read_json_auto(${raw_glob_sql}, format='newline_delimited', union_by_name=true, hive_partitioning=false)
-) TO ${daily_parquet_sql} (FORMAT PARQUET, COMPRESSION ZSTD);"
-
-  if ! run_duckdb "$copy_sql" >/dev/null; then
-    echo "error: failed to write ${daily_parquet}; leaving raw/dt=${dt}/ untouched" >&2
-    failed=$((failed + 1))
-    continue
-  fi
-
-  verify_sql="${s3_prelude}
-SELECT
-  (SELECT COUNT(*) FROM read_json_auto(${raw_glob_sql}, format='newline_delimited', union_by_name=true, hive_partitioning=false)) AS raw_count,
-  (SELECT COUNT(*) FROM read_parquet(${daily_parquet_sql})) AS parquet_count;"
-
-  cleanup_unverified_parquet() {
-    if [[ -n "$local_dir" ]]; then
-      rm -f "$daily_parquet"
-    else
-      run_aws s3 rm "$daily_parquet" >/dev/null 2>&1 || true
+    if [[ -z "$local_dir" ]]; then
+      etag="$(run_aws s3api head-object --bucket "$bucket" --key "$daily_key" --query ETag --output text)"
+      condition=(--if-match "$etag")
     fi
-  }
-
-  counts="$(run_duckdb "$verify_sql" | tail -n 1)" || {
-    echo "error: count verification query failed for dt=${dt}; removing unverified parquet and leaving raw/dt=${dt}/ untouched" >&2
-    cleanup_unverified_parquet
-    failed=$((failed + 1))
-    continue
-  }
-
-  raw_count="${counts%%|*}"
-  parquet_count="${counts#*|}"
-  if [[ "$counts" != *"|"* || ! "$raw_count" =~ ^[0-9]+$ || ! "$parquet_count" =~ ^[0-9]+$ ]]; then
-    echo "error: unexpected count verification output for dt=${dt}: '${counts}'; removing unverified parquet and leaving raw/dt=${dt}/ untouched" >&2
-    cleanup_unverified_parquet
-    failed=$((failed + 1))
-    continue
+    # A retry after publication can include both new and already copied events.
+    merge="WITH prior AS (SELECT * FROM read_parquet($(sql_quote "$data_root/$daily_key"), hive_partitioning=false))
+SELECT * FROM prior
+UNION ALL BY NAME
+SELECT * FROM incoming ANTI JOIN prior USING (request_id, request_time)"
   fi
 
-  if [[ "$raw_count" != "$parquet_count" ]]; then
-    echo "error: count mismatch for dt=${dt} (raw=${raw_count}, parquet=${parquet_count}); removing unverified parquet and leaving raw/dt=${dt}/ untouched" >&2
-    cleanup_unverified_parquet
+  echo "compacting dt=$dt: ${#raw_keys[@]} raw batches"
+  inputs="$(IFS=,; printf '%s' "${raw_sql[*]}")"
+  sql="$s3_prelude
+CREATE TEMP VIEW incoming AS
+  SELECT * FROM read_json_auto([$inputs], format='newline_delimited', union_by_name=true, hive_partitioning=false);
+CREATE TEMP TABLE merged AS $merge;
+COPY (SELECT * FROM merged) TO $(sql_quote "$staged") (FORMAT PARQUET, COMPRESSION ZSTD);
+SELECT (SELECT COUNT(*) FROM merged) AS raw_count,
+       (SELECT COUNT(*) FROM read_parquet($(sql_quote "$staged"), hive_partitioning=false)) AS parquet_count;"
+
+  if ! counts="$(printf '%s\n' "$sql" | "$duckdb_bin" -batch -bail -noheader -list | tail -n 1)" ||
+     [[ ! "$counts" =~ ^[0-9]+\|[0-9]+$ || "${counts%%|*}" != "${counts#*|}" ]]; then
+    echo "error: failed to write or verify dt=$dt; leaving daily and raw untouched" >&2
     failed=$((failed + 1))
     continue
   fi
 
   if [[ -n "$local_dir" ]]; then
-    rm -rf "${local_dir}/raw/dt=${dt}"
+    mkdir -p "$local_dir/daily/dt=$dt"
+    mv -- "$staged" "$local_dir/$daily_key"
   else
-    run_aws s3 rm "s3://${bucket}/raw/dt=${dt}/" --recursive >/dev/null
+    run_aws s3api put-object --bucket "$bucket" --key "$daily_key" --body "$staged" "${condition[@]}" >/dev/null
   fi
-
-  echo "compacted dt=${dt}: ${parquet_count} events verified, raw/dt=${dt}/ removed"
+  delete_snapshot "$dt"
+  echo "compacted dt=$dt: ${counts#*|} events verified"
   compacted=$((compacted + 1))
 done
 
 echo "done: compacted=${compacted} skipped=${skipped} failed=${failed} (cutoff<${cutoff_date})"
-if [[ "$failed" -gt 0 ]]; then
-  exit 1
-fi
+[[ "$failed" == 0 ]]

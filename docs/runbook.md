@@ -62,7 +62,7 @@ Run every destructive and end-to-end check on internal staging before touching p
    - Trace one parity request's `<processID>-<hex_seq>` `requestId` across response JSON, Grafana Loki logs, and the gzipped NDJSON chunk in `ib.wf-proxy-events-staging`.
 7. **DuckDB analytics dry run**:
    - Run `./analytics/report.sh all --bucket ib.wf-proxy-events-staging` on day one to confirm empty `daily/` glob handling over `raw/` only.
-   - After UTC `00:30` (or using a synthetic past-date `raw/dt=2025-01-01/` object in the staging bucket), run `./analytics/compact.sh --bucket ib.wf-proxy-events-staging` followed by `./analytics/report.sh all --bucket ib.wf-proxy-events-staging` to confirm zstd Parquet output, exact `COUNT(*)` check, `raw/` cleanup, and mixed `daily/` + `raw/` reads.
+   - Use an AWS CLI with `s3api put-object --if-match` and `--if-none-match` support. After UTC `00:30` (or using a synthetic past-date `raw/dt=2025-01-01/` object in the staging bucket), run `./analytics/compact.sh --bucket ib.wf-proxy-events-staging` followed by `./analytics/report.sh all --bucket ib.wf-proxy-events-staging` to confirm zstd Parquet output, the row-count check, cleanup of only the verified batches, and mixed `daily/` + `raw/` reads. If a conditional write fails, rerun compaction. A late batch for a date already in `daily/` appears in reports after the next successful compaction.
 8. **Real watch smoke test**: point a real `ya-twf` watch (or Connect IQ simulator) at `https://watch.bdgn.me/watch-api/v2/YAFace` via the `wcUrl` setting and confirm **Location**, Weather, and FX tiles render cleanly.
 
 ---

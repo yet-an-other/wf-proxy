@@ -93,7 +93,6 @@ if [[ "$sql" == *"COPY ("* ]]; then
       printf 'PAR1' > "$dest"
     fi
   fi
-  exit 0
 fi
 
 if [[ "$sql" == *"AS raw_count"* ]]; then
@@ -135,12 +134,16 @@ if [[ "${1:-}" == "s3api" && "${2:-}" == "list-objects-v2" ]]; then
     printf '%s\n' "${FAKE_S3_RAW_PREFIXES:-None}"
   elif [[ "$prefix" == "daily/" ]]; then
     printf '%s\n' "${FAKE_S3_DAILY_PREFIXES:-None}"
+  elif [[ "$prefix" == raw/dt=*/ ]]; then
+    printf '%sa.ndjson.gz\t%sb.ndjson.gz\t%sother.txt\n' "$prefix" "$prefix" "$prefix"
   fi
   exit 0
 fi
-if [[ "${1:-}" == "s3" && "${2:-}" == "rm" ]]; then
-  exit 0
-fi
+case "$1 $2" in
+  "s3api head-object") echo '"previous"'; exit 0 ;;
+  "s3api put-object") exit "${FAKE_PUT_EXIT:-0}" ;;
+  "s3api delete-objects") echo 0; exit 0 ;;
+esac
 echo "unexpected aws call: $*" >&2
 exit 1
 EOF
@@ -248,7 +251,7 @@ assert_contains "$sql_1d2" "DATE '2025-06-01' AS from_date" "--to without --from
 assert_contains "$sql_1d2" "DATE '2025-06-30' AS to_date" "--to should be preserved"
 pass "report.sh --to without --from defaults to 30 inclusive days"
 
-# 1e. compact.sh happy path + cutoff + already-compacted skip (local)
+# 1e. compact.sh happy path + cutoff + already-compacted replay (local)
 data_1e="${tmp_dir}/data_1e"
 write_gz_fixture "${data_1e}/raw/dt=2025-01-01/1.ndjson.gz" \
   "$(make_event_json "r1" "2025-01-01T10:00:00.000Z" "dev1" "null")"
@@ -265,12 +268,12 @@ FAKE_DUCKDB_LOG="$log_1e" FAKE_VERIFY_COUNTS="1|1" DUCKDB_BIN="${fake_bin}/duckd
 
 [[ -f "${data_1e}/daily/dt=2025-01-01/events.parquet" ]] || fail "2025-01-01 parquet should be created"
 [[ ! -d "${data_1e}/raw/dt=2025-01-01" ]] || fail "2025-01-01 raw/ should be removed after verified compaction"
-[[ -d "${data_1e}/raw/dt=2025-01-02" ]] || fail "already-in-daily 2025-01-02 raw/ should be skipped untouched"
+[[ ! -d "${data_1e}/raw/dt=2025-01-02" ]] || fail "reconciled raw/ should be removed"
 [[ -d "${data_1e}/raw/dt=${today_utc}" ]] || fail "today UTC raw/ must not be compacted or deleted"
 sql_1e="$(cat "$log_1e")"
 assert_contains "$sql_1e" "union_by_name=true" "compact.sh must use union_by_name=true"
 assert_contains "$sql_1e" "FORMAT PARQUET, COMPRESSION ZSTD" "compact.sh must write zstd Parquet"
-pass "compact.sh cutoff, already-compacted skip, and verified delete"
+pass "compact.sh cutoff, reconciliation, and verified delete"
 
 # 1f. compact.sh count mismatch must abort deletion and exit non-zero
 data_1f="${tmp_dir}/data_1f"
@@ -285,7 +288,7 @@ fi
 [[ ! -f "${data_1f}/daily/dt=2025-01-05/events.parquet" ]] || fail "unverified daily parquet must be cleaned up on COUNT(*) mismatch"
 pass "compact.sh preserves raw/ and cleans up unverified parquet on COUNT(*) mismatch"
 
-# 1g. compact.sh S3 mode calls aws s3 rm --recursive only after verified count
+# 1g. Publish conditionally, then delete just the keys DuckDB read.
 log_1g="${tmp_dir}/log_1g.txt"
 aws_1g="${tmp_dir}/aws_1g.txt"
 FAKE_DUCKDB_LOG="$log_1g" FAKE_AWS_LOG="$aws_1g" FAKE_VERIFY_COUNTS="5|5" \
@@ -295,9 +298,23 @@ FAKE_DUCKDB_LOG="$log_1g" FAKE_AWS_LOG="$aws_1g" FAKE_VERIFY_COUNTS="5|5" \
   "$compact_sh" --bucket ib.wf-proxy-events-staging >/dev/null
 
 aws_out_1g="$(cat "$aws_1g")"
-assert_contains "$aws_out_1g" "AWS (profile=wf-proxy-events): s3 rm s3://ib.wf-proxy-events-staging/raw/dt=2025-01-01/ --recursive" "S3 mode should delete verified compacted raw/ prefix"
+assert_contains "$aws_out_1g" "s3api put-object --bucket ib.wf-proxy-events-staging --key daily/dt=2025-01-01/events.parquet" "publish verified file"
+assert_contains "$aws_out_1g" "--if-none-match *" "never overwrite a concurrently published day"
+assert_contains "$aws_out_1g" 'Objects=[{Key=raw/dt=2025-01-01/a.ndjson.gz},{Key=raw/dt=2025-01-01/b.ndjson.gz}]' "delete only the snapshot"
+assert_not_contains "$aws_out_1g" "--recursive" "never remove a whole date"
+assert_contains "$(cat "$log_1g")" "a.ndjson.gz','s3://ib.wf-proxy-events-staging/raw/dt=2025-01-01/b.ndjson.gz" "read the same S3 keys"
 assert_not_contains "$aws_out_1g" "dt=${today_utc}" "S3 mode must not delete today UTC raw/"
-pass "compact.sh S3 mode with --bucket override and aws s3 rm --recursive"
+pass "compact.sh deletes only verified S3 keys"
+
+aws_conflict="${tmp_dir}/conflict.log"
+if FAKE_DUCKDB_LOG="$log_1g" FAKE_AWS_LOG="$aws_conflict" FAKE_PUT_EXIT=1 \
+  FAKE_S3_RAW_PREFIXES="raw/dt=2025-01-01/" FAKE_S3_DAILY_PREFIXES="daily/dt=2025-01-01/" \
+  DUCKDB_BIN="${fake_bin}/duckdb" AWS_BIN="${fake_bin}/aws" "$compact_sh" >/dev/null 2>&1; then
+  fail "a rejected conditional write must fail compaction"
+fi
+assert_contains "$(cat "$aws_conflict")" '--if-match "previous"' "guard the prior Parquet version"
+assert_not_contains "$(cat "$aws_conflict")" "delete-objects" "failed publish must retain every input"
+pass "compact.sh concurrent publication preserves raw inputs"
 
 # ---------------------------------------------------------------------------
 # 2. Real DuckDB end-to-end tests (when duckdb CLI is installed)
@@ -316,10 +333,26 @@ if command -v duckdb >/dev/null 2>&1; then
   out="$( "$report_sh" "$query_sql" --local-dir "$data_real" --csv )"
   assert_contains "$out" $'cnt\n4' "real duckdb: raw-only count should be 4"
 
-  # Compact closed day (2025-01-01), leave today_utc in raw/
-  "$compact_sh" --local-dir "$data_real" >/dev/null
+  # A retry can land between the verification query and cleanup.
+  interleave="${fake_bin}/interleave"
+  cat > "$interleave" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+sql="$(cat)"
+duckdb "$@" <<< "$sql"
+if [[ "$sql" == *"AS raw_count"* ]]; then
+  cp "$LATE_BATCH" "$RAW_DAY/late.ndjson.gz"
+fi
+EOF
+  chmod +x "$interleave"
+  raw_day="${data_real}/raw/dt=2025-01-01"
+  late_batch="${tmp_dir}/late.ndjson.gz"
+  write_gz_fixture "$late_batch" "$(make_event_json r5 2025-01-01T22:00:00.000Z dev5 '"twf"')"
+  LATE_BATCH="$late_batch" RAW_DAY="$raw_day" DUCKDB_BIN="$interleave" \
+    "$compact_sh" --local-dir "$data_real" >/dev/null
   [[ -f "${data_real}/daily/dt=2025-01-01/events.parquet" ]] || fail "real duckdb: parquet missing"
-  [[ ! -d "${data_real}/raw/dt=2025-01-01" ]] || fail "real duckdb: compacted raw/ not deleted"
+  [[ -f "$raw_day/late.ndjson.gz" ]] || fail "late batch was deleted without verification"
+  [[ ! -f "$raw_day/1000-a-1.ndjson.gz" ]] || fail "verified raw batch not deleted"
   [[ -d "${data_real}/raw/dt=${today_utc}" ]] || fail "real duckdb: today raw/ should remain"
 
   # Re-add duplicate raw/ for 2025-01-01 and verify zero double-counting
@@ -335,6 +368,15 @@ if command -v duckdb >/dev/null 2>&1; then
   # Filter by --app ya-watchface (r1 + r3 with null app_name = 2)
   out="$( "$report_sh" "$query_sql" --local-dir "$data_real" --app ya-watchface --csv )"
   assert_contains "$out" $'cnt\n2' "real duckdb: --app ya-watchface count should be 2"
+
+  "$compact_sh" --local-dir "$data_real" >/dev/null
+  [[ ! -d "$raw_day" ]] || fail "late batch was not reconciled"
+  out="$( "$report_sh" "$query_sql" --local-dir "$data_real" --csv )"
+  assert_contains "$out" $'cnt\n5' "report must include the late event exactly once"
+  printf 'SELECT request_id FROM events ORDER BY request_id;\n' > "${tmp_dir}/ids.sql"
+  ids="$("$report_sh" "${tmp_dir}/ids.sql" --local-dir "$data_real" --csv)"
+  [[ "$ids" == $'request_id\nr1\nr2\nr3\nr4\nr5' ]] || fail "merged event IDs do not match the inputs"
+  pass "compaction retains a late batch and reconciles it without counting replays"
 
   # Empty bucket
   empty_real="${tmp_dir}/empty_real"

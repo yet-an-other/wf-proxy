@@ -447,10 +447,10 @@ Single consolidated dashboard with `$env` variable (`"prod"` | `"staging"`, defa
 - Credentials: DuckDB `httpfs` with `CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION 'eu-central-1')` reusing local `AWS_PROFILE` / `~/.aws/credentials`.
 - Both `analytics/compact.sh` and `analytics/report.sh` default to `S3_BUCKET="${S3_BUCKET:-ib.wf-proxy-events}"` and accept `--bucket <name>` so staging dry runs can target `ib.wf-proxy-events-staging`.
 - **`analytics/compact.sh [--bucket <name>]`**:
-  1. List UTC `dt=YYYY-MM-DD` prefixes under `raw/` strictly older than `(now_utc - 30m)::date` that do not yet exist in `daily/`.
-  2. Write `daily/dt=YYYY-MM-DD/events.parquet` with zstd compression from `raw/dt=YYYY-MM-DD/*.ndjson.gz` (`union_by_name=true`).
-  3. Verify `COUNT(*)` of the written Parquet file equals `COUNT(*)` of the source `raw/` files.
-  4. Delete `raw/dt=YYYY-MM-DD/` via `aws s3 rm --recursive` only after counts match.
+  1. For each UTC date under `raw/` strictly older than `(now_utc - 30m)::date`, list the exact `*.ndjson.gz` keys. Include dates already in `daily/` because uploads can arrive late.
+  2. Read only those keys. Keep existing daily rows and append events not already present by `(request_id, request_time)` so retrying cleanup cannot double-count a request. Match columns by name.
+  3. Stage a local zstd Parquet file and check its row count against the merged rows. Publish to `daily/dt=YYYY-MM-DD/events.parquet` by atomic rename locally or by conditional S3 upload against the prior ETag, requiring absence for a new day.
+  4. Delete only the listed input keys after successful verification and publication. A later batch stays in `raw/` until the next compaction. Daily-first reports include it after that compaction.
 - **`analytics/report.sh [view|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--app twf|ya-watchface|all] [--csv] [--html [out.html]] [--publish] [--publish-path <stem>] [--no-overwrite] [--compact] [--bucket <name>]`**:
   - Build a temporary `events` view combining `daily/dt=*/events.parquet` and uncompacted `raw/dt=*/*.ndjson.gz` (filtering `raw/` to `dt` partitions absent from `daily/` so a partial compaction never double-counts). Check prefix existence before globbing so empty `daily/` or `raw/` never crashes DuckDB on day one.
   - Default range for range views: last 30 UTC days.
