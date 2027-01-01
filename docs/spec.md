@@ -360,7 +360,7 @@ Every NDJSON line serializes all 33 keys explicitly (no `omitempty`). Future sch
 - Enqueue: non-blocking push to a 1,000-event buffered channel. If full, drop immediately, log at `ERROR`, and increment `wf_proxy.s3.events_dropped{reason="channel_full"}`.
 - Flush triggers: every `15m` OR `1,000` accumulated events, whichever comes first. Split each flush batch by `event.RequestTime.UTC().Format("2006-01-02")` so UTC midnight boundaries land in the exact `dt=` partition.
 - Retry queue: on `PutObject` failure, retain the already-gzipped batch and its original S3 key in a bounded queue capped at `10,000` events (~700 KB RAM). Retry with jittered exponential backoff (`5s` initial, `2x` factor, `5m` cap) reusing the exact S3 key. When the 10,000-event cap fills, drop the oldest pending batch, log at `ERROR`, and increment `wf_proxy.s3.events_dropped{reason="retry_queue_full"}`.
-- Shutdown flush: on `SIGTERM`, after HTTP drain finishes, close the channel and attempt final uploads within a `10s` budget; if timed out, log lost event count and increment `wf_proxy.s3.events_dropped{reason="shutdown_timeout"}`.
+- Shutdown flush: on `SIGTERM`, after HTTP drain finishes, close the channel. The `10s` budget covers in-flight uploads, retries and final flushes. At expiry cancel active uploads, log the unsent event count and increment `wf_proxy.s3.events_dropped{reason="shutdown_timeout"}` before flushing Service Telemetry.
 
 ---
 

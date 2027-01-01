@@ -76,10 +76,10 @@ type Sink struct {
 	seq      atomic.Uint64
 	buffered atomic.Int64
 
-	shutdownMu  sync.Mutex
-	shutdownCtx context.Context
-	startOnce   sync.Once
-	stopOnce    sync.Once
+	workCtx   context.Context
+	cancel    context.CancelFunc
+	startOnce sync.Once
+	stopOnce  sync.Once
 }
 
 // NewSink creates a Sink. Call Start to run its background flush loop.
@@ -121,6 +121,7 @@ func NewSink(cfg SinkConfig) *Sink {
 		maxBackoff = DefaultMaxBackoff
 	}
 
+	workCtx, cancel := context.WithCancel(context.Background())
 	return &Sink{
 		putter:        cfg.Putter,
 		processID:     cfg.ProcessID,
@@ -135,7 +136,8 @@ func NewSink(cfg SinkConfig) *Sink {
 		maxBackoff:    maxBackoff,
 		ch:            make(chan WatchUsageEvent, chCap),
 		done:          make(chan struct{}),
-		shutdownCtx:   context.Background(),
+		workCtx:       workCtx,
+		cancel:        cancel,
 	}
 }
 
@@ -177,29 +179,29 @@ func (s *Sink) Shutdown(ctx context.Context) {
 	if s == nil {
 		return
 	}
+	if ctx.Err() != nil {
+		s.cancel()
+	}
 	s.Start()
-	s.stopOnce.Do(func() {
-		s.shutdownMu.Lock()
-		s.shutdownCtx = ctx
-		s.shutdownMu.Unlock()
-		close(s.ch)
-	})
-	<-s.done
-}
-
-func (s *Sink) getShutdownCtx() context.Context {
-	s.shutdownMu.Lock()
-	defer s.shutdownMu.Unlock()
-	return s.shutdownCtx
+	s.stopOnce.Do(func() { close(s.ch) })
+	select {
+	case <-s.done:
+	case <-ctx.Done():
+		s.cancel()
+		<-s.done
+	}
 }
 
 func (s *Sink) run() {
 	defer close(s.done)
+	defer s.cancel()
+	ctx := s.workCtx
 
 	var (
-		batch       []WatchUsageEvent
-		retryQueue  []pendingBatch
-		retryEvents int
+		batch         []WatchUsageEvent
+		retryQueue    []pendingBatch
+		retryEvents   int
+		shutdownDrops int
 	)
 
 	updateBuffered := func() {
@@ -231,8 +233,12 @@ func (s *Sink) run() {
 		retryEvents += pb.count
 	}
 
-	flushBatch := func(ctx context.Context, events []WatchUsageEvent) {
+	flushBatch := func(events []WatchUsageEvent) {
 		if len(events) == 0 {
+			return
+		}
+		if ctx.Err() != nil {
+			shutdownDrops += len(events)
 			return
 		}
 		batches, err := s.buildBatches(events)
@@ -245,16 +251,18 @@ func (s *Sink) run() {
 		}
 		for _, pb := range batches {
 			if ctx.Err() != nil {
-				pb.attempts++
-				retryQueue = append(retryQueue, pb)
-				retryEvents += pb.count
+				shutdownDrops += pb.count
 				continue
 			}
 			if err := s.putter.PutObject(ctx, pb.key, pb.body); err != nil {
-				s.logger.Error("s3 put failed, queueing retry", "key", pb.key, "events", pb.count, "error", err)
 				if s.metrics != nil {
 					s.metrics.RecordS3Flush(ctx, "error")
 				}
+				if ctx.Err() != nil {
+					shutdownDrops += pb.count
+					continue
+				}
+				s.logger.Error("s3 put failed, queueing retry", "key", pb.key, "events", pb.count, "error", err)
 				enqueueRetry(pb)
 				continue
 			}
@@ -264,7 +272,7 @@ func (s *Sink) run() {
 		}
 	}
 
-	drainRetries := func(ctx context.Context, force bool) {
+	drainRetries := func(force bool) {
 		if len(retryQueue) == 0 {
 			return
 		}
@@ -285,8 +293,10 @@ func (s *Sink) run() {
 				if s.metrics != nil {
 					s.metrics.RecordS3Flush(ctx, "error")
 				}
-				pb.attempts++
-				pb.nextRetry = now.Add(s.backoff(pb.attempts))
+				if ctx.Err() == nil {
+					pb.attempts++
+					pb.nextRetry = now.Add(s.backoff(pb.attempts))
+				}
 				kept = append(kept, pb)
 				continue
 			}
@@ -317,7 +327,7 @@ func (s *Sink) run() {
 			default:
 			}
 		}
-		if len(retryQueue) == 0 {
+		if len(retryQueue) == 0 || ctx.Err() != nil {
 			return
 		}
 		earliest := retryQueue[0].nextRetry
@@ -347,25 +357,25 @@ func (s *Sink) run() {
 		select {
 		case ev, ok := <-s.ch:
 			if !ok {
-				ctx := s.getShutdownCtx()
-				flushBatch(ctx, batch)
-				batch = nil
-				drainRetries(ctx, true)
-				if retryEvents > 0 {
-					s.logger.Error("s3 shutdown timed out, dropping pending events",
-						"events", retryEvents, "batches", len(retryQueue))
+				flushBatch(batch)
+				drainRetries(true)
+				shutdownDrops += retryEvents
+				if shutdownDrops > 0 {
+					s.logger.Error("s3 shutdown timed out, dropping pending events", "events", shutdownDrops)
 					if s.metrics != nil {
-						s.metrics.RecordS3EventsDropped(context.Background(), DropShutdown, int64(retryEvents))
+						s.metrics.RecordS3EventsDropped(context.Background(), DropShutdown, int64(shutdownDrops))
 					}
-					retryEvents = 0
-					retryQueue = nil
 				}
-				updateBuffered()
+				s.buffered.Store(0)
 				return
+			}
+			if ctx.Err() != nil {
+				shutdownDrops++
+				continue
 			}
 			batch = append(batch, ev)
 			if len(batch) >= s.batchSize {
-				flushBatch(context.Background(), batch)
+				flushBatch(batch)
 				batch = nil
 				resetFlushTimer()
 				resetRetryTimer()
@@ -374,7 +384,7 @@ func (s *Sink) run() {
 
 		case <-flushTimer.C:
 			if len(batch) > 0 {
-				flushBatch(context.Background(), batch)
+				flushBatch(batch)
 				batch = nil
 				resetRetryTimer()
 			}
@@ -382,7 +392,7 @@ func (s *Sink) run() {
 			updateBuffered()
 
 		case <-retryTimer.C:
-			drainRetries(context.Background(), false)
+			drainRetries(false)
 			resetRetryTimer()
 			updateBuffered()
 		}

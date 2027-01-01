@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -25,10 +26,10 @@ type putCall struct {
 type fakePutter struct {
 	mu    sync.Mutex
 	calls []putCall
-	errFn func(callIdx int, key string) error
+	errFn func(ctx context.Context, callIdx int) error
 }
 
-func (f *fakePutter) PutObject(_ context.Context, key string, body []byte) error {
+func (f *fakePutter) PutObject(ctx context.Context, key string, body []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	idx := len(f.calls)
@@ -36,7 +37,7 @@ func (f *fakePutter) PutObject(_ context.Context, key string, body []byte) error
 	copy(cp, body)
 	f.calls = append(f.calls, putCall{key: key, body: cp})
 	if f.errFn != nil {
-		return f.errFn(idx, key)
+		return f.errFn(ctx, idx)
 	}
 	return nil
 }
@@ -236,7 +237,7 @@ func TestSinkUTCMidnightSplitAndGzip(t *testing.T) {
 
 func TestSinkBackoffAndIdenticalKeyReuse(t *testing.T) {
 	putter := &fakePutter{
-		errFn: func(callIdx int, _ string) error {
+		errFn: func(_ context.Context, callIdx int) error {
 			if callIdx == 0 {
 				return errors.New("s3 temporarily unavailable")
 			}
@@ -304,7 +305,7 @@ func TestSinkBackoffAndIdenticalKeyReuse(t *testing.T) {
 
 func TestSinkRetryQueueDropOldest(t *testing.T) {
 	putter := &fakePutter{
-		errFn: func(int, string) error {
+		errFn: func(context.Context, int) error {
 			return errors.New("s3 down")
 		},
 	}
@@ -342,7 +343,7 @@ func TestSinkRetryQueueDropOldest(t *testing.T) {
 	// Cancel shutdown immediately so pending 4 events drop as shutdown_timeout.
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		if len(putter.snapshot()) >= 3 {
+		if metrics.getDrop(DropRetryQueueFull) > 0 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -356,6 +357,82 @@ func TestSinkRetryQueueDropOldest(t *testing.T) {
 	}
 	if got := metrics.getDrop(DropShutdown); got != 4 {
 		t.Errorf("shutdown_timeout drops = %d, want 4", got)
+	}
+}
+
+func TestSinkShutdownDeadline(t *testing.T) {
+	const budget = 30 * time.Millisecond
+	for _, tc := range []struct {
+		name      string
+		batchSize int
+		blockAt   int
+		finishIn  time.Duration
+		wantDrops int64
+	}{
+		{"in-flight upload and queued event", 1, 0, time.Minute, 2},
+		{"in-flight retry and queued event", 1, 1, time.Minute, 2},
+		{"final flush", 3, 0, time.Minute, 2},
+		{"graceful drain", 1, 0, time.Millisecond, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := make(chan struct{})
+				putter := &fakePutter{errFn: func(ctx context.Context, idx int) error {
+					if idx < tc.blockAt {
+						return errors.New("temporary failure")
+					}
+					if idx == tc.blockAt {
+						close(started)
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(tc.finishIn):
+						return nil
+					}
+				}}
+				metrics := newFakeMetrics()
+				sink := NewSink(SinkConfig{
+					Putter:        putter,
+					Metrics:       metrics,
+					BatchSize:     tc.batchSize,
+					RetryQueueCap: 1,
+					Jitter:        func(time.Duration) time.Duration { return 0 },
+				})
+				sink.Start()
+				sink.Enqueue(WatchUsageEvent{RequestID: "1"})
+				if tc.batchSize == 1 {
+					<-started
+				}
+				sink.Enqueue(WatchUsageEvent{RequestID: "2"})
+
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(context.Background(), budget)
+				defer cancel()
+				sink.Shutdown(ctx)
+				if elapsed := time.Since(start); elapsed > budget || tc.wantDrops > 0 && elapsed < budget {
+					t.Errorf("Shutdown took %v, budget %v", elapsed, budget)
+				}
+				select {
+				case <-sink.done:
+				default:
+					t.Fatal("Shutdown returned before the worker exited")
+				}
+				if got := metrics.getDrop(DropShutdown); got != tc.wantDrops {
+					t.Errorf("shutdown_timeout drops = %d, want %d", got, tc.wantDrops)
+				}
+				if tc.wantDrops > 0 {
+					if got := len(putter.snapshot()); got != tc.blockAt+1 {
+						t.Errorf("PutObject calls = %d, want %d", got, tc.blockAt+1)
+					}
+				} else if got := metrics.getFlush("ok"); got != 2 {
+					t.Errorf("successful uploads = %d, want 2", got)
+				}
+				if got := sink.PendingEvents(); got != 0 {
+					t.Errorf("PendingEvents = %d, want 0", got)
+				}
+			})
+		})
 	}
 }
 
