@@ -437,13 +437,115 @@ if command -v duckdb >/dev/null 2>&1; then
   assert_not_contains "$out_twf" "fenix7" "--app twf must exclude ya-watchface fenix7"
   assert_not_contains "$out_twf" "nil" "--app twf must exclude ya-watchface nil"
 
-  # Running `all` 10 views on both populated and empty buckets succeeds cleanly
+  # 11_monthly_history: monthly distinct devices + requests across all-time history
+  out_11="$( "$report_sh" 11_monthly_history --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --csv )"
+  assert_contains "$out_11" "month_utc,New,Old,Total,requests" "11: header should match"
+  assert_contains "$out_11" "${old_day:0:7}," "11: should include historical month"
+
+  # 12_currency_pairs_range: USD/EUR (2 devices: dev_new1 + dev_new2) and GBP/USD (1 device) in range
+  out_12="$( "$report_sh" 12_currency_pairs_range --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --csv )"
+  assert_contains "$out_12" "USD/EUR,2,2" "12: USD/EUR should have 2 devices, 2 requests"
+  assert_contains "$out_12" "GBP/USD,1,1" "12: GBP/USD should have 1 device, 1 request"
+
+  # 13_daily_traffic_range: requests, devices, errors_5xx, p50_ms, p95_ms
+  out_13="$( "$report_sh" 13_daily_traffic_range --local-dir "$data_views" --from "$day_m3" --to "$day_m1" --csv )"
+  assert_contains "$out_13" "${day_m3},2,2,0," "13: day_m3 should have 2 requests, 2 devices, 0 5xx"
+
+  # Running `all` 13 views on both populated and empty buckets succeeds cleanly
   out_all="$( "$report_sh" all --local-dir "$data_views" --from "$day_m3" --to "$day_m1" )"
   assert_contains "$out_all" "=== 01_uniq_devices_month ===" "all should render view 01"
   assert_contains "$out_all" "=== 10_apps_and_sources ===" "all should render view 10"
+  assert_contains "$out_all" "=== 13_daily_traffic_range ===" "all should render view 13"
   "$report_sh" all --local-dir "$empty_real" --from "$day_m3" --to "$day_m1" >/dev/null
 
-  pass "real duckdb all 10 product analytics SQL views (01..10)"
+  pass "real duckdb all 13 product analytics SQL views (01..13)"
+
+  # Standalone HTML generation (populated + empty)
+  html_out="${tmp_dir}/report.html"
+  printed_path="$( "$report_sh" --html "$html_out" --local-dir "$data_views" --from "$day_m3" --to "$day_m1" )"
+  [[ "$printed_path" == "$html_out" && -s "$html_out" ]] || fail "--html should write and print output path"
+
+  html_content="$(cat "$html_out")"
+  assert_contains "$html_content" "<title>wf-proxy Watch Usage Analytics (${day_m3} to ${day_m1})</title>" "HTML must contain meaningful <title>"
+  assert_contains "$html_content" "map-zoom-in" "HTML must contain map zoom controls"
+  assert_contains "$html_content" "Berlin, Germany" "HTML must embed location data"
+  assert_contains "$html_content" "USD/EUR" "HTML must embed currency pair data"
+  assert_not_contains "$html_content" "https://" "HTML must not reference external https:// assets"
+  assert_not_contains "$html_content" "http://" "HTML must not reference external http:// assets"
+  assert_not_contains "$html_content" "dev_hist" "HTML must never leak device_id (dev_hist)"
+  assert_not_contains "$html_content" "dev_ret" "HTML must never leak device_id (dev_ret)"
+  assert_not_contains "$html_content" "dev_new1" "HTML must never leak device_id (dev_new1)"
+  assert_not_contains "$html_content" "dev_today_new" "HTML must never leak device_id (dev_today_new)"
+
+  python3 -c '
+import json, re, sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"<script id=\"report-data\" type=\"application/json\">(.*?)</script>", txt, re.S)
+assert m, "missing embedded JSON script"
+data = json.loads(m.group(1))
+assert set(data["slices"].keys()) == {"all", "ya-watchface", "twf"}
+assert len(data["slices"]["all"]["08_locations_range"]) >= 2
+assert len(data["slices"]["twf"]["04_devices_range"]) >= 1
+' "$html_out"
+
+  # Empty bucket HTML must also succeed cleanly
+  html_empty="${tmp_dir}/empty.html"
+  "$report_sh" --html "$html_empty" --local-dir "$empty_real" --from "$day_m3" --to "$day_m1" >/dev/null
+  [[ -s "$html_empty" ]] || fail "--html on empty bucket should still produce valid HTML"
+
+  # Publish safety guard & fake pubhub + compact integration
+  fake_pubhub="${fake_bin}/pubhub"
+  pubhub_log="${tmp_dir}/pubhub.log"
+  cat > "$fake_pubhub" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'PUBHUB: %s\n' "$*" >> "${FAKE_PUBHUB_LOG:?}"
+if [[ "${1:-}" == "publish" ]]; then
+  [[ -f "${2:-}" && "${2:-}" == *.html ]] || { echo "missing html file" >&2; exit 2; }
+  echo "https://pubhub.example/${3}.html"
+fi
+EOF
+  chmod +x "$fake_pubhub"
+
+  fake_compact="${fake_bin}/compact.sh"
+  compact_log="${tmp_dir}/compact.log"
+  cat > "$fake_compact" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'COMPACT: %s\n' "$*" >> "${FAKE_COMPACT_LOG:?}"
+EOF
+  chmod +x "$fake_compact"
+
+  # Guard: local-dir without explicit --publish-path must be refused
+  if FAKE_PUBHUB_LOG="$pubhub_log" PUBHUB_BIN="$fake_pubhub" \
+     "$report_sh" --publish --local-dir "$data_views" >/dev/null 2>&1; then
+    fail "--publish with --local-dir and default prod path must fail"
+  fi
+
+  # Guard: --html + --csv and single-view + --html must be refused
+  if "$report_sh" --html "$html_out" --csv --local-dir "$data_views" >/dev/null 2>&1; then
+    fail "--html + --csv must fail"
+  fi
+  if "$report_sh" 01_uniq_devices_month --html "$html_out" --local-dir "$data_views" >/dev/null 2>&1; then
+    fail "single view + --html must fail"
+  fi
+  if "$report_sh" --publish --publish-path "wf-proxy/index" --local-dir "$data_views" >/dev/null 2>&1; then
+    fail "reserved publish-path segment must fail"
+  fi
+
+  # Valid publish with --compact and --no-overwrite
+  pub_url="$(FAKE_PUBHUB_LOG="$pubhub_log" PUBHUB_BIN="$fake_pubhub" \
+    FAKE_COMPACT_LOG="$compact_log" COMPACT_SH="$fake_compact" \
+    "$report_sh" --publish --publish-path "wf-proxy/analytics/test-snapshot" --no-overwrite --compact --local-dir "$data_views" --from "$day_m3" --to "$day_m1" 2>/dev/null)"
+  assert_contains "$pub_url" "https://pubhub.example/wf-proxy/analytics/test-snapshot.html" "--publish should print returned URL"
+  pub_logged="$(cat "$pubhub_log")"
+  assert_contains "$pub_logged" "PUBHUB: publish " "pubhub publish should be invoked"
+  assert_contains "$pub_logged" "wf-proxy/analytics/test-snapshot" "pubhub should receive explicit publish path"
+  assert_contains "$pub_logged" "--no-overwrite" "pubhub should receive --no-overwrite when requested"
+  assert_contains "$pub_logged" "PUBHUB: describe-project wf-proxy " "pubhub describe-project should be called"
+  assert_contains "$(cat "$compact_log")" "COMPACT: --local-dir ${data_views}" "--compact should run compact.sh first"
+
+  pass "real duckdb standalone HTML report, privacy checks, and pubhub publish contract"
 else
   echo "SKIP: duckdb CLI not installed; ran offline contract tests only"
 fi

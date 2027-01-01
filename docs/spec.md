@@ -451,11 +451,13 @@ Single consolidated dashboard with `$env` variable (`"prod"` | `"staging"`, defa
   2. Write `daily/dt=YYYY-MM-DD/events.parquet` with zstd compression from `raw/dt=YYYY-MM-DD/*.ndjson.gz` (`union_by_name=true`).
   3. Verify `COUNT(*)` of the written Parquet file equals `COUNT(*)` of the source `raw/` files.
   4. Delete `raw/dt=YYYY-MM-DD/` via `aws s3 rm --recursive` only after counts match.
-- **`analytics/report.sh [view|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--app twf|ya-watchface|all] [--csv] [--bucket <name>]`**:
+- **`analytics/report.sh [view|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--app twf|ya-watchface|all] [--csv] [--html [out.html]] [--publish] [--publish-path <stem>] [--no-overwrite] [--compact] [--bucket <name>]`**:
   - Build a temporary `events` view combining `daily/dt=*/events.parquet` and uncompacted `raw/dt=*/*.ndjson.gz` (filtering `raw/` to `dt` partitions absent from `daily/` so a partial compaction never double-counts). Check prefix existence before globbing so empty `daily/` or `raw/` never crashes DuckDB on day one.
   - Default range for range views: last 30 UTC days.
   - Normalize missing **App Name** via `COALESCE(app_name, 'ya-watchface')`.
   - Compute lifetime `first_seen_date = MIN(request_time::DATE)` grouped by `(device_id, COALESCE(app_name, 'ya-watchface'))` and split `New` vs `Old` with conditional `COUNT(DISTINCT)` (never an `INNER JOIN` that drops zero-new days). Count shared placeholder **Device ID**s as-is for legacy parity.
+  - `--html [out.html]` runs a single-pass DuckDB export across all views and all 3 app slices (`all`, `ya-watchface`, `twf`), then invokes `analytics/render_html.py` (Python 3 stdlib, zero external CDN dependencies) to build a self-contained HTML report with inline SVG charts, an inline world bubble map, auto light/dark theme, and interactive app/range toggles. No **Device ID**s are emitted.
+  - `--publish` builds the HTML report and publishes it directly via `pubhub publish` (default rolling path `wf-proxy/analytics/watch-usage`, guarded against non-production buckets unless `--publish-path` is explicitly given) plus `pubhub describe-project`. `--compact` optionally runs `analytics/compact.sh` before querying.
 - **SQL views (`analytics/sql/`)**:
   1. `01_uniq_devices_month.sql`: last 30 closed UTC days (`dt`, `New`, `Old`, `Total`).
   2. `02_uniq_devices_today.sql`: today UTC (`New`, `Old`, `Total`).
@@ -467,6 +469,9 @@ Single consolidated dashboard with `$env` variable (`"prod"` | `"staging"`, defa
   8. `08_locations_range.sql`: `location_display_name`, `country_code`, distinct devices desc, `AVG(lat)`, `AVG(lon)` (`--csv` friendly, replaces legacy `Geo visual` + `Cities`).
   9. `09_countries_range.sql`: `country_code`, `country_name`, distinct devices desc in range.
   10. `10_apps_and_sources.sql`: `COALESCE(app_name, 'ya-watchface')` range and all-time distinct devices, plus weather/FX provider and `*_source` provenance breakdown.
+  11. `11_monthly_history.sql`: monthly distinct devices (`New`, `Old`, `Total`) and request volume across full all-time history.
+  12. `12_currency_pairs_range.sql`: top `base_currency/target_currency` pairs (distinct devices and requests) in range.
+  13. `13_daily_traffic_range.sql`: daily requests, distinct devices, `5xx` error count, and p50/p95 `duration_ms` latency in range.
 
 ---
 

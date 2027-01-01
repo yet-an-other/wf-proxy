@@ -2,7 +2,9 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 [view|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--app twf|ya-watchface|all] [--csv] [--bucket <name>] [--profile <name>] [--local-dir <dir>]" >&2
+  cat >&2 <<EOF
+Usage: $0 [view|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--app twf|ya-watchface|all] [--csv] [--html [out.html]] [--publish] [--publish-path <stem>] [--no-overwrite] [--compact] [--bucket <name>] [--profile <name>] [--local-dir <dir>]
+EOF
   exit 1
 }
 
@@ -14,11 +16,21 @@ from_date=""
 to_date=""
 app_filter="all"
 csv_mode=false
+html_mode=false
+html_out=""
+publish_mode=false
+publish_path="wf-proxy/analytics/watch-usage"
+publish_path_explicit=false
+no_overwrite=false
+compact_first=false
 bucket="${S3_BUCKET:-ib.wf-proxy-events}"
 aws_profile="${AWS_PROFILE:-}"
 local_dir="${ANALYTICS_DATA_ROOT:-}"
 duckdb_bin="${DUCKDB_BIN:-duckdb}"
 aws_bin="${AWS_BIN:-aws}"
+python_bin="${PYTHON_BIN:-python3}"
+pubhub_bin="${PUBHUB_BIN:-pubhub}"
+compact_sh="${COMPACT_SH:-${script_dir}/compact.sh}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -39,6 +51,35 @@ while [[ $# -gt 0 ]]; do
       ;;
     --csv)
       csv_mode=true
+      shift
+      ;;
+    --html)
+      html_mode=true
+      if [[ $# -ge 2 && "$2" != -* ]]; then
+        html_out="$2"
+        shift 2
+      else
+        html_out="watch-usage-report.html"
+        shift
+      fi
+      ;;
+    --publish)
+      publish_mode=true
+      html_mode=true
+      shift
+      ;;
+    --publish-path)
+      [[ $# -ge 2 ]] || usage
+      publish_path="$2"
+      publish_path_explicit=true
+      shift 2
+      ;;
+    --no-overwrite)
+      no_overwrite=true
+      shift
+      ;;
+    --compact)
+      compact_first=true
       shift
       ;;
     --bucket)
@@ -74,6 +115,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$html_mode" == true ]]; then
+  if [[ "$csv_mode" == true ]]; then
+    echo "error: --html/--publish cannot be combined with --csv" >&2
+    exit 1
+  fi
+  if [[ -n "$view" && "$view" != "all" ]]; then
+    echo "error: --html/--publish always builds the full report (got view: $view)" >&2
+    exit 1
+  fi
+fi
+
 view="${view:-all}"
 if [[ -z "$to_date" ]]; then
   to_date="$(date -u +%Y-%m-%d)"
@@ -101,6 +153,37 @@ case "$app_filter" in
     exit 1
     ;;
 esac
+
+validate_publish_path() {
+  local raw="$1"
+  local stem="${raw%.html}"
+  if [[ ${#raw} -gt 200 || -z "$stem" ]]; then
+    echo "error: invalid --publish-path: $raw" >&2
+    exit 1
+  fi
+  IFS='/' read -r -a segs <<< "$stem"
+  if [[ ${#segs[@]} -lt 2 ]]; then
+    echo "error: --publish-path must include project and artifact name (got: $raw)" >&2
+    exit 1
+  fi
+  local seg
+  for seg in "${segs[@]}"; do
+    if [[ ! "$seg" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || [[ ${#seg} -gt 63 ]] || [[ "$seg" == "index" ]] || [[ "$seg" == "cdn-cgi" ]]; then
+      echo "error: invalid --publish-path segment '${seg}' in '${raw}'" >&2
+      exit 1
+    fi
+  done
+}
+
+if [[ "$publish_mode" == true ]]; then
+  validate_publish_path "$publish_path"
+  if [[ "$publish_path_explicit" == false ]]; then
+    if [[ -n "$local_dir" || "$bucket" != "ib.wf-proxy-events" ]]; then
+      echo "error: refusing to publish non-production source (${local_dir:-s3://$bucket}) to default prod path '${publish_path}'; pass --bucket ib.wf-proxy-events or an explicit --publish-path" >&2
+      exit 1
+    fi
+  fi
+fi
 
 sql_quote() {
   printf "'%s'" "${1//\'/\'\'}"
@@ -149,6 +232,13 @@ build_s3_prelude() {
 }
 
 require_cmd "$duckdb_bin"
+if [[ "$html_mode" == true ]]; then
+  require_cmd "$python_bin"
+fi
+if [[ "$publish_mode" == true ]]; then
+  require_cmd "$pubhub_bin"
+fi
+
 if [[ -z "$local_dir" ]]; then
   require_cmd "$aws_bin"
   if [[ ! "$bucket" =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -164,6 +254,19 @@ if [[ -z "$local_dir" ]]; then
 else
   local_dir="${local_dir%/}"
   data_root="$local_dir"
+fi
+
+if [[ "$compact_first" == true ]]; then
+  compact_args=()
+  if [[ -n "$local_dir" ]]; then
+    compact_args+=(--local-dir "$local_dir")
+  else
+    compact_args+=(--bucket "$bucket")
+    if [[ -n "$aws_profile" ]]; then
+      compact_args+=(--profile "$aws_profile")
+    fi
+  fi
+  "$compact_sh" "${compact_args[@]}" >&2
 fi
 
 resolve_sql_files() {
@@ -369,6 +472,115 @@ EOF
 }
 
 prelude_sql="$(build_events_view_sql)"
+
+if [[ "$html_mode" == true ]]; then
+  tmp_work="$(mktemp -d "${TMPDIR:-/tmp}/wf-proxy-report.XXXXXX")"
+  trap 'rm -rf "$tmp_work"' EXIT
+
+  if [[ -n "$html_out" ]]; then
+    target_html="$html_out"
+  else
+    target_html="${tmp_work}/watch-usage.html"
+  fi
+  if [[ "$publish_mode" == true && "$target_html" != *.html ]]; then
+    echo "error: HTML output file for --publish must end in .html (got: $target_html)" >&2
+    exit 1
+  fi
+
+  generated_at_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  source_label="${local_dir:-s3://${bucket}}"
+  "$python_bin" -c '
+import json, sys
+meta = {
+    "generated_at_utc": sys.argv[1],
+    "from_date": sys.argv[2],
+    "to_date": sys.argv[3],
+    "source_label": sys.argv[4],
+    "default_app": sys.argv[5],
+}
+with open(sys.argv[6], "w", encoding="utf-8") as f:
+    json.dump(meta, f)
+' "$generated_at_utc" "$from_date" "$to_date" "$source_label" "$app_filter" "${tmp_work}/meta.json"
+
+  # Single-pass DuckDB session: materialize needed columns once, then export all views for all 3 app slices.
+  batch_sql="${tmp_work}/export.sql"
+  {
+    printf '%s\n' "$prelude_sql"
+    cat <<'EOF'
+.output /dev/null
+CREATE TEMP TABLE base_events AS
+SELECT
+  device_id,
+  app_name,
+  request_time,
+  device_name,
+  face_version,
+  location_display_name,
+  country_code,
+  country_name,
+  lat,
+  lon,
+  weather_provider,
+  exchange_provider,
+  location_source,
+  weather_source,
+  exchange_source,
+  base_currency,
+  target_currency,
+  http_status,
+  duration_ms
+FROM events_all;
+EOF
+    for slice in all ya-watchface twf; do
+      mkdir -p "${tmp_work}/${slice}"
+      if [[ "$slice" == "all" ]]; then
+        printf 'CREATE OR REPLACE TEMP VIEW events AS SELECT * FROM base_events;\n'
+      else
+        printf "CREATE OR REPLACE TEMP VIEW events AS SELECT * FROM base_events WHERE COALESCE(app_name, 'ya-watchface') = %s;\n" "$(sql_quote "$slice")"
+      fi
+      cat <<EOF
+COPY (
+  SELECT
+    COUNT(*) AS total_requests,
+    COUNT(DISTINCT device_id) AS total_devices,
+    COUNT(*) FILTER (WHERE request_time::DATE BETWEEN (SELECT from_date FROM report_params) AND (SELECT to_date FROM report_params)) AS range_requests,
+    COUNT(DISTINCT device_id) FILTER (WHERE request_time::DATE BETWEEN (SELECT from_date FROM report_params) AND (SELECT to_date FROM report_params)) AS range_devices
+  FROM events
+) TO $(sql_quote "${tmp_work}/${slice}/summary.json") (FORMAT JSON, ARRAY true);
+EOF
+      for sql_file in "${sql_files[@]}"; do
+        vname="$(basename "$sql_file" .sql)"
+        # Strip trailing semicolon and whitespace so COPY (...) wraps cleanly.
+        vsql="$(sed -e ':a' -e '/^[[:space:]]*$/{$d;N;ba' -e '}' "$sql_file" | sed '$s/;[[:space:]]*$//')"
+        printf 'COPY (\n%s\n) TO %s (FORMAT JSON, ARRAY true);\n' \
+          "$vsql" "$(sql_quote "${tmp_work}/${slice}/${vname}.json")"
+      done
+    done
+    printf '.output\n'
+  } > "$batch_sql"
+
+  "$duckdb_bin" -batch < "$batch_sql"
+  "$python_bin" "${script_dir}/render_html.py" "$tmp_work" "$target_html"
+
+  if [[ "$publish_mode" == true ]]; then
+    pub_desc="Standalone watch usage analytics report (${from_date} to ${to_date} UTC, generated ${generated_at_utc}) from wf-proxy S3 Watch Usage Events."
+    pub_args=(publish "$target_html" "$publish_path" -d "$pub_desc")
+    if [[ "$no_overwrite" == true ]]; then
+      pub_args+=(--no-overwrite)
+    fi
+    pub_url="$("$pubhub_bin" "${pub_args[@]}")"
+    project_slug="${publish_path%%/*}"
+    "$pubhub_bin" describe-project "$project_slug" \
+      "Stateless Go proxy for Garmin watch faces serving weather, location, and exchange rates with S3 usage analytics." \
+      >/dev/null 2>&1 || echo "warning: pubhub describe-project skipped or failed for ${project_slug}" >&2
+    printf '%s\n' "$pub_url"
+    echo "Published (public, unlisted): ${pub_url}" >&2
+  else
+    printf '%s\n' "$target_html"
+  fi
+  exit 0
+fi
+
 duckdb_args=(-batch)
 if [[ "$csv_mode" == true ]]; then
   duckdb_args+=(-csv)
