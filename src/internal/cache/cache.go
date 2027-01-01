@@ -19,6 +19,36 @@ const (
 	SourceStale  = "stale"
 )
 
+// Flights shares one detached fetch per key. A canceled caller stops waiting
+// without interrupting the fetch for the remaining callers.
+type Flights struct {
+	group singleflight.Group
+}
+
+// Do returns nil if the caller stopped waiting.
+func (f *Flights) Do(ctx context.Context, key string, fetch func() (any, error)) *singleflight.Result {
+	// DoChan re-panics outside any request goroutine. Carry panics back to
+	// each waiting resolver so its ordinary request recovery can run.
+	type fetchPanic struct{ value any }
+	ch := f.group.DoChan(key, func() (v any, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				v = fetchPanic{p}
+			}
+		}()
+		return fetch()
+	})
+	select {
+	case <-ctx.Done():
+		return nil
+	case res := <-ch:
+		if p, ok := res.Val.(fetchPanic); ok {
+			panic(p.value)
+		}
+		return &res
+	}
+}
+
 // Config configures a bounded LRU + detached singleflight cache.
 type Config struct {
 	MaxEntries      int
@@ -59,7 +89,7 @@ type Cache[V any] struct {
 
 	mu  sync.Mutex
 	lru *simplelru.LRU[string, entry[V]]
-	sf  singleflight.Group
+	sf  Flights
 }
 
 // New constructs a Cache. MaxEntries must be positive.
@@ -117,7 +147,7 @@ func (c *Cache[V]) GetOrFetchTTL(ctx context.Context, key string, fetch func(con
 		return Result[V]{}, err
 	}
 
-	ch := c.sf.DoChan(key, func() (any, error) {
+	r := c.sf.Do(ctx, key, func() (any, error) {
 		if v, ok := c.getFresh(key); ok {
 			return sfResult[V]{value: v, fromCache: true}, nil
 		}
@@ -137,13 +167,12 @@ func (c *Cache[V]) GetOrFetchTTL(ctx context.Context, key string, fetch func(con
 		}
 
 		c.mu.Lock()
+		defer c.mu.Unlock()
 		c.lru.Add(key, entry[V]{value: v, fetchedAt: c.now(), freshTTL: freshTTL})
-		c.mu.Unlock()
 		return sfResult[V]{value: v}, nil
 	})
 
-	select {
-	case <-ctx.Done():
+	if r == nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			if v, age, ok := c.getStale(key); ok {
 				return Result[V]{
@@ -155,26 +184,25 @@ func (c *Cache[V]) GetOrFetchTTL(ctx context.Context, key string, fetch func(con
 			}
 		}
 		return Result[V]{}, ctx.Err()
-	case r := <-ch:
-		if r.Err == nil {
-			sr := r.Val.(sfResult[V])
-			src := SourceRemote
-			if sr.fromCache {
-				src = SourceCache
-			}
-			return Result[V]{Value: sr.value, Source: src}, nil
-		}
-
-		if v, age, ok := c.getStale(key); ok {
-			return Result[V]{
-				Value:    v,
-				Source:   SourceStale,
-				CacheAge: age,
-				StaleErr: r.Err,
-			}, nil
-		}
-		return Result[V]{}, r.Err
 	}
+	if r.Err == nil {
+		sr := r.Val.(sfResult[V])
+		src := SourceRemote
+		if sr.fromCache {
+			src = SourceCache
+		}
+		return Result[V]{Value: sr.value, Source: src}, nil
+	}
+
+	if v, age, ok := c.getStale(key); ok {
+		return Result[V]{
+			Value:    v,
+			Source:   SourceStale,
+			CacheAge: age,
+			StaleErr: r.Err,
+		}, nil
+	}
+	return Result[V]{}, r.Err
 }
 
 func (c *Cache[V]) getFresh(key string) (V, bool) {

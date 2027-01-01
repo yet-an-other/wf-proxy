@@ -160,7 +160,7 @@ Never use `omitempty` on `WatchResponse`, section objects, `ErrorResponse`, or b
 - Overall request deadline: `6s`.
 - Return HTTP `200` `WatchResponse` when at least one requested section succeeds (fresh or stale-if-error), or when zero upstream sections were requested.
 - Return HTTP `503` `ErrorResponse` (`statusMessage: "Service Unavailable"`, `description: "Server Error: temporarily unable to process request"`) when every requested upstream section fails with no usable stale cache.
-- Return HTTP `500` `ErrorResponse` on recovered panics or unhandled internal errors.
+- Return HTTP `500` `ErrorResponse` on recovered panics or unhandled internal errors. A panic in a resolver or shared fetch fails each waiting request without terminating the process. Join the workers before completing the response and its Watch Usage Event.
 
 ### 1.5 Intentional parity deltas vs `watch-cluster`
 

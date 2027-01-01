@@ -109,19 +109,9 @@ func TestEventEmissionScopeAndPanicAfterValidation(t *testing.T) {
 	}
 
 	// Emitted: recovered panic after validation (500).
-	h.handleYAFace = func(w http.ResponseWriter, r *http.Request, requestID string, start time.Time, evSlot **events.WatchUsageEvent) {
-		q, errDesc := parseWatchQuery(r.URL.RawQuery)
-		if errDesc != "" {
-			t.Fatalf("unexpected validation error: %s", errDesc)
-		}
-		*evSlot = buildBaseEvent(q, requestID, start)
-		panic("boom after validation")
-	}
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/watch-api/v2/YAFace?did=d2", nil))
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("panic status = %d, want 500", rec.Code)
-	}
+	h.location = panicLocation{}
+	rec, root := getYAFace(t, h, "/watch-api/v2/YAFace?did=d2&lat=52.524&lon=0")
+	assertErrorResponse(t, rec, root, http.StatusInternalServerError, "Server Error: temporarily unable to process request")
 
 	sink.Shutdown(context.Background())
 
@@ -148,7 +138,8 @@ func TestEventEmissionScopeAndPanicAfterValidation(t *testing.T) {
 	}
 
 	ev1 := evs[1]
-	if ev1["device_id"] != "d2" || ev1["http_status"] != float64(500) {
+	if ev1["device_id"] != "d2" || ev1["http_status"] != float64(500) || ev1["request_id"] != root["traceId"] ||
+		ev1["lat"] != 52.52 || ev1["lon"] != 0.0 || ev1["location_source"] != "error" {
 		t.Errorf("unexpected panic event ev1: %v", ev1)
 	}
 }

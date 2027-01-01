@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/hashicorp/golang-lru/v2/simplelru"
-	"golang.org/x/sync/singleflight"
 
 	"github.com/yet-an-other/wf-proxy/internal/cache"
 )
@@ -149,8 +148,8 @@ type Resolver struct {
 	ffLastErrCode   int
 	ffLastErrReason string
 
-	sf   singleflight.Group
-	ffSF singleflight.Group
+	sf   cache.Flights
+	ffSF cache.Flights
 }
 
 // New constructs a currency exchange Resolver.
@@ -300,7 +299,7 @@ func (r *Resolver) Resolve(ctx context.Context, base, target string) Result {
 
 func (r *Resolver) resolveTwelveData(ctx context.Context, bc, tc, directKey, inverseKey string) (Result, bool, error) {
 	sfKey := canonicalKey(bc, tc)
-	ch := r.sf.DoChan(sfKey, func() (any, error) {
+	res := r.sf.Do(ctx, sfKey, func() (any, error) {
 		if res, ok := r.lookupFresh(directKey, inverseKey); ok {
 			if res.Source == "error" {
 				return nil, &upstreamError{
@@ -354,8 +353,7 @@ func (r *Resolver) resolveTwelveData(ctx context.Context, bc, tc, directKey, inv
 		}, nil
 	})
 
-	select {
-	case <-ctx.Done():
+	if res == nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return Result{
 				Source:      "error",
@@ -364,39 +362,38 @@ func (r *Resolver) resolveTwelveData(ctx context.Context, bc, tc, directKey, inv
 			}, true, nil
 		}
 		return Result{}, false, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			if errors.Is(res.Err, errTwelveDataSkipped) {
-				return Result{}, false, nil
-			}
-			var ue *upstreamError
-			if errors.As(res.Err, &ue) && ue.negative {
-				return Result{
-					Source:      "error",
-					ErrorCode:   ue.code,
-					ErrorReason: ue.reason,
-				}, true, nil
-			}
-			return Result{}, false, res.Err
-		}
-
-		out := res.Val.(sfOutcome)
-		rate := out.rate
-		if out.base != bc || out.target != tc {
-			rate = 1.0 / out.rate
-		}
-		src := cache.SourceRemote
-		if out.fromCache {
-			src = cache.SourceCache
-		}
-		return Result{
-			Exchange: Exchange{
-				Rate:     rate,
-				Provider: ProviderTwelveData,
-			},
-			Source: src,
-		}, true, nil
 	}
+	if res.Err != nil {
+		if errors.Is(res.Err, errTwelveDataSkipped) {
+			return Result{}, false, nil
+		}
+		var ue *upstreamError
+		if errors.As(res.Err, &ue) && ue.negative {
+			return Result{
+				Source:      "error",
+				ErrorCode:   ue.code,
+				ErrorReason: ue.reason,
+			}, true, nil
+		}
+		return Result{}, false, res.Err
+	}
+
+	out := res.Val.(sfOutcome)
+	rate := out.rate
+	if out.base != bc || out.target != tc {
+		rate = 1.0 / out.rate
+	}
+	src := cache.SourceRemote
+	if out.fromCache {
+		src = cache.SourceCache
+	}
+	return Result{
+		Exchange: Exchange{
+			Rate:     rate,
+			Provider: ProviderTwelveData,
+		},
+		Source: src,
+	}, true, nil
 }
 
 func (r *Resolver) resolveFrankfurter(ctx context.Context, bc, tc string) (Result, bool, error) {
@@ -418,7 +415,7 @@ func (r *Resolver) resolveFrankfurter(ctx context.Context, bc, tc string) (Resul
 		return Result{}, false, ctx.Err()
 	}
 
-	ch := r.ffSF.DoChan("usd", func() (any, error) {
+	res := r.ffSF.Do(ctx, "usd", func() (any, error) {
 		r.mu.Lock()
 		now := r.now()
 		if len(r.ffRates) > 0 && now.Sub(r.ffFetchedAt) <= r.freshTTL {
@@ -461,8 +458,7 @@ func (r *Resolver) resolveFrankfurter(ctx context.Context, bc, tc string) (Resul
 		return ffOutcome{rates: rates, fromCache: false}, nil
 	})
 
-	select {
-	case <-ctx.Done():
+	if res == nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return Result{
 				Source:      "error",
@@ -474,31 +470,30 @@ func (r *Resolver) resolveFrankfurter(ctx context.Context, bc, tc string) (Resul
 			return res, true, nil
 		}
 		return Result{}, false, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			if staleRes, ok := r.lookupFrankfurterStale(bc, tc, res.Err); ok {
-				return staleRes, true, nil
-			}
-			return Result{}, false, res.Err
-		}
-
-		out := res.Val.(ffOutcome)
-		rate, ok := crossRate(out.rates, bc, tc)
-		if !ok {
-			return Result{}, false, &upstreamError{code: http.StatusBadRequest, reason: "currency not supported"}
-		}
-		src := cache.SourceRemote
-		if out.fromCache {
-			src = cache.SourceCache
-		}
-		return Result{
-			Exchange: Exchange{
-				Rate:     rate,
-				Provider: ProviderFrankfurter,
-			},
-			Source: src,
-		}, true, nil
 	}
+	if res.Err != nil {
+		if staleRes, ok := r.lookupFrankfurterStale(bc, tc, res.Err); ok {
+			return staleRes, true, nil
+		}
+		return Result{}, false, res.Err
+	}
+
+	out := res.Val.(ffOutcome)
+	rate, ok := crossRate(out.rates, bc, tc)
+	if !ok {
+		return Result{}, false, &upstreamError{code: http.StatusBadRequest, reason: "currency not supported"}
+	}
+	src := cache.SourceRemote
+	if out.fromCache {
+		src = cache.SourceCache
+	}
+	return Result{
+		Exchange: Exchange{
+			Rate:     rate,
+			Provider: ProviderFrankfurter,
+		},
+		Source: src,
+	}, true, nil
 }
 
 // lookupFrankfurterLocal serves a fresh Frankfurter table or honors the 5m retry cooldown.

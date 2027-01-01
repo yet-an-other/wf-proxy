@@ -11,10 +11,11 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yet-an-other/wf-proxy/internal/events"
+	"github.com/yet-an-other/wf-proxy/internal/exchange"
 	"github.com/yet-an-other/wf-proxy/internal/location"
+	"github.com/yet-an-other/wf-proxy/internal/weather"
 )
 
 var requestIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{8}$`)
@@ -299,40 +300,31 @@ func TestHealthEndpointsAndDrainFlip(t *testing.T) {
 	}
 }
 
+type panicLocation struct{}
+
+func (panicLocation) Resolve(context.Context, float64, float64) location.Result {
+	panic("location panic")
+}
+
+type panicTransport struct{}
+
+func (panicTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	panic("upstream fetch panic")
+}
+
 func TestPanicRecovery(t *testing.T) {
-	h := newTestHandler(t)
-	h.handleYAFace = func(http.ResponseWriter, *http.Request, string, time.Time, **events.WatchUsageEvent) {
-		panic("boom")
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/watch-api/v2/YAFace", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500; body = %s", rec.Code, rec.Body.String())
-	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
-		t.Errorf("Content-Type = %q, want %q", ct, "application/json; charset=utf-8")
-	}
-	var errResp map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
-	}
-	if errResp["statusCode"] != float64(500) {
-		t.Errorf("statusCode = %#v, want 500", errResp["statusCode"])
-	}
-	if errResp["statusMessage"] != "Internal Server Error" {
-		t.Errorf("statusMessage = %#v, want %q", errResp["statusMessage"], "Internal Server Error")
-	}
-	if errResp["description"] != "Server Error: temporarily unable to process request" {
-		t.Errorf("description = %#v", errResp["description"])
-	}
-	traceID, ok := errResp["traceId"].(string)
-	if !ok || !requestIDPattern.MatchString(traceID) {
-		t.Errorf("traceId = %#v, want 8hex-8hex", errResp["traceId"])
-	}
-	if errResp["serverVersion"] != "test-1.0" {
-		t.Errorf("serverVersion = %#v, want %q", errResp["serverVersion"], "test-1.0")
+	client := &http.Client{Transport: panicTransport{}}
+	h := New(Config{
+		Version:  "test-1.0",
+		Logger:   slog.New(slog.DiscardHandler),
+		Location: stubLocationResolver{},
+		Weather:  weather.New(weather.Config{Client: client, OpenWeatherEnabled: true, OpenWeatherAPIKey: "test"}),
+		Exchange: exchange.New(exchange.Config{Client: client, TwelveDataEnabled: true, TwelveDataAPIKey: "test"}),
+	})
+	for _, query := range []string{"wp=OpenWeather", "bc=usd&tc=eur", "wp=OpenWeather&bc=usd&tc=eur"} {
+		t.Run(query, func(t *testing.T) {
+			rec, root := getYAFace(t, h, "/watch-api/v2/YAFace?did=d&lat=0&lon=0&"+query)
+			assertErrorResponse(t, rec, root, http.StatusInternalServerError, "Server Error: temporarily unable to process request")
+		})
 	}
 }

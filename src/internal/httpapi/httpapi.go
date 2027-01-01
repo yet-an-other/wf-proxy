@@ -123,19 +123,18 @@ type Config struct {
 
 // Handler serves watchface and health endpoints with panic recovery and structured logs.
 type Handler struct {
-	version      string
-	processID    string
-	refInterval  int
-	logger       *slog.Logger
-	telemetry    *telemetry.Telemetry
-	eventSink    *events.Sink
-	rateLimiter  *ratelimit.Limiter
-	location     LocationResolver
-	weather      WeatherResolver
-	exchange     ExchangeResolver
-	ready        atomic.Bool
-	seq          atomic.Uint64
-	handleYAFace func(w http.ResponseWriter, r *http.Request, requestID string, start time.Time, ev **events.WatchUsageEvent)
+	version     string
+	processID   string
+	refInterval int
+	logger      *slog.Logger
+	telemetry   *telemetry.Telemetry
+	eventSink   *events.Sink
+	rateLimiter *ratelimit.Limiter
+	location    LocationResolver
+	weather     WeatherResolver
+	exchange    ExchangeResolver
+	ready       atomic.Bool
+	seq         atomic.Uint64
 }
 
 // New constructs a ready Handler.
@@ -170,7 +169,6 @@ func New(cfg Config) *Handler {
 		exchange:    cfg.Exchange,
 	}
 	h.ready.Store(true)
-	h.handleYAFace = h.serveYAFace
 	return h
 }
 
@@ -208,7 +206,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				rw.WriteHeader(http.StatusMethodNotAllowed)
 				return
 			}
-			h.serveWithRecovery(rw, req, "/watch-api/v2/YAFace", h.handleYAFace)
+			h.serveYAFace(rw, req)
 		})
 		return
 	}
@@ -252,12 +250,8 @@ func (h *Handler) serveInstrumented(w http.ResponseWriter, r *http.Request, rout
 	fn(rec, r)
 }
 
-func (h *Handler) serveWithRecovery(
-	w http.ResponseWriter,
-	r *http.Request,
-	route string,
-	fn func(http.ResponseWriter, *http.Request, string, time.Time, **events.WatchUsageEvent),
-) {
+func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request) {
+	const route = "/watch-api/v2/YAFace"
 	start := time.Now()
 	requestID := h.NextRequestID()
 	statusCode := http.StatusOK
@@ -320,31 +314,30 @@ func (h *Handler) serveWithRecovery(
 		}
 	}()
 
-	fn(rec, r, requestID, start, &ev)
-}
-
-func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID string, start time.Time, evSlot **events.WatchUsageEvent) {
 	q, errDesc := parseWatchQuery(r.URL.RawQuery)
 	if errDesc != "" {
 		if errDesc == errMissingDID {
 			h.telemetry.RecordRateLimitRejected(r.Context(), "missing_device_id")
 		}
-		h.writeError(w, http.StatusBadRequest, errDesc, requestID)
+		h.writeError(rec, http.StatusBadRequest, errDesc, requestID)
 		return
 	}
 
 	if h.rateLimiter != nil {
 		if res := h.rateLimiter.Allow(q.deviceID); !res.Allowed {
 			h.telemetry.RecordRateLimitRejected(r.Context(), string(res.Reason))
-			w.Header().Set("Retry-After", strconv.Itoa(res.RetryAfter))
-			h.writeError(w, http.StatusTooManyRequests, fmt.Sprintf("Too many requests, retry after %d", res.RetryAfter), requestID)
+			rec.Header().Set("Retry-After", strconv.Itoa(res.RetryAfter))
+			h.writeError(rec, http.StatusTooManyRequests, fmt.Sprintf("Too many requests, retry after %d", res.RetryAfter), requestID)
 			return
 		}
 	}
 
-	ev := buildBaseEvent(q, requestID, start)
-	*evSlot = ev
+	ev = buildBaseEvent(q, requestID, start)
+	h.resolveYAFace(rec, r, q, ev)
+}
 
+func (h *Handler) resolveYAFace(w http.ResponseWriter, r *http.Request, q watchQuery, ev *events.WatchUsageEvent) {
+	requestID := ev.RequestID
 	reqCtx, cancel := context.WithTimeout(r.Context(), requestDeadline)
 	defer cancel()
 
@@ -365,6 +358,8 @@ func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID 
 
 	var (
 		wg          sync.WaitGroup
+		panicOnce   sync.Once
+		panicStack  []byte
 		locRes      location.Result
 		hasLocRes   bool
 		weatherRes  weather.Result
@@ -373,43 +368,59 @@ func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID 
 		hasExchRes  bool
 	)
 
+	run := func(resolve func()) {
+		wg.Go(func() {
+			defer func() {
+				if recover() != nil {
+					panicOnce.Do(func() {
+						panicStack = debug.Stack()
+						cancel()
+					})
+				}
+			}()
+			resolve()
+		})
+	}
+
 	if q.hasCoords() {
 		requestedUpstreams++
+		ev.LocationSource = events.SourceError
 		if h.location != nil {
 			hasLocRes = true
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			run(func() {
 				locRes = h.location.Resolve(reqCtx, q.lat, q.lon)
-			}()
+			})
 		}
 
 		if q.weatherErr == "" && q.weatherProvider != "" {
 			requestedUpstreams++
+			ev.WeatherSource = events.SourceError
 			if h.weather != nil {
 				hasWeathRes = true
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				run(func() {
 					weatherRes = h.weather.Resolve(reqCtx, q.weatherProvider, q.lat, q.lon)
-				}()
+				})
 			}
 		}
 	}
 
 	if q.exchangeErr == "" && q.hasExchange {
 		requestedUpstreams++
+		ev.ExchangeSource = events.SourceError
 		if h.exchange != nil {
 			hasExchRes = true
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			run(func() {
 				exchRes = h.exchange.Resolve(reqCtx, q.baseCurrency, q.targetCurrency)
-			}()
+			})
 		}
 	}
 
 	wg.Wait()
+	if panicStack != nil {
+		h.logger.Error("resolver panic recovered", "request_id", requestID, "stack", string(panicStack))
+		h.writeError(w, http.StatusInternalServerError, "Server Error: temporarily unable to process request", requestID)
+		return
+	}
 
 	if q.hasCoords() {
 		if hasLocRes {
@@ -443,7 +454,6 @@ func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID 
 			}
 		} else {
 			locSection = LocationSection{Status: stubStatus}
-			ev.LocationSource = events.SourceError
 		}
 
 		if q.weatherErr != "" {
@@ -496,7 +506,6 @@ func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID 
 				}
 			} else {
 				weatherSection.Status = stubStatus
-				ev.WeatherSource = events.SourceError
 			}
 		}
 	}
@@ -538,7 +547,6 @@ func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID 
 			}
 		} else {
 			exchangeSection.Status = stubStatus
-			ev.ExchangeSource = events.SourceError
 		}
 	}
 
