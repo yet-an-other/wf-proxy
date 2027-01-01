@@ -152,3 +152,44 @@ func TestEventEmissionScopeAndPanicAfterValidation(t *testing.T) {
 		t.Errorf("unexpected panic event ev1: %v", ev1)
 	}
 }
+
+func TestEventIndependentQueryFields(t *testing.T) {
+	for _, tc := range []struct {
+		query                  string
+		lat, lon, base, target any
+		invalidPair            bool
+	}{
+		{"lat=52.524&bc=usd&tc=xx", 52.52, nil, "USD", "xx", true},
+		{"lon=-13.406&bc=+xY+&tc=+eur+", nil, -13.41, "xY", "EUR", true},
+		{"lat=0&lon=&bc=usd", 0.0, nil, "USD", nil, false},
+		{"lon=0&tc=eur", nil, 0.0, nil, "EUR", false},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			putter := &capturePutter{}
+			sink := events.NewSink(events.SinkConfig{Putter: putter})
+			sink.Start()
+			h := New(Config{EventSink: sink})
+			rec, root := getYAFace(t, h, "/watch-api/v2/YAFace?did=d&wp=OpenWeather&"+tc.query)
+			sink.Shutdown(context.Background())
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+			}
+			assertSectionStatus(t, root, "location", 0, 0, true)
+			assertSectionStatus(t, root, "weather", 0, 0, true)
+			if tc.invalidPair {
+				assertSectionStatus(t, root, "exchange", -1, http.StatusBadRequest, false)
+			} else {
+				assertSectionStatus(t, root, "exchange", 0, 0, true)
+			}
+			evs := putter.decodeAll(t)
+			if len(evs) != 1 {
+				t.Fatalf("emitted %d events, want 1", len(evs))
+			}
+			ev := evs[0]
+			if ev["request_id"] != root["requestId"] || ev["http_status"] != 200.0 || ev["lat"] != tc.lat ||
+				ev["lon"] != tc.lon || ev["base_currency"] != tc.base || ev["target_currency"] != tc.target {
+				t.Errorf("unexpected event: %v", ev)
+			}
+		})
+	}
+}

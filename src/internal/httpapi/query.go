@@ -16,20 +16,21 @@ type watchQuery struct {
 	frameworkVersion string
 	ciqVersion       string
 
-	hasCoords bool
-	lat       float64
-	lon       float64
+	hasLat, hasLon bool
+	lat, lon       float64
 
 	weatherProviderRequested string
 	weatherProvider          string
 	weatherErr               string
 
-	hasExchange       bool
-	baseCurrency      string
-	targetCurrency    string
-	baseCurrencyRaw   string
-	targetCurrencyRaw string
-	exchangeErr       string
+	hasExchange    bool
+	baseCurrency   string
+	targetCurrency string
+	exchangeErr    string
+}
+
+func (q watchQuery) hasCoords() bool {
+	return q.hasLat && q.hasLon
 }
 
 const errMissingDID = "Query parameter 'did' is required"
@@ -50,55 +51,49 @@ func parseWatchQuery(rawQuery string) (watchQuery, string) {
 		frameworkVersion:         strings.TrimSpace(params["fw"]),
 		ciqVersion:               strings.TrimSpace(params["ciqv"]),
 		weatherProviderRequested: strings.TrimSpace(params["wp"]),
-		baseCurrencyRaw:          strings.TrimSpace(params["bc"]),
-		targetCurrencyRaw:        strings.TrimSpace(params["tc"]),
+		baseCurrency:             strings.TrimSpace(params["bc"]),
+		targetCurrency:           strings.TrimSpace(params["tc"]),
+		hasLat:                   params["lat"] != "",
+		hasLon:                   params["lon"] != "",
 	}
 
-	latRaw := params["lat"]
-	lonRaw := params["lon"]
-	var lat, lon float64
 	var err error
-	if latRaw != "" {
-		lat, err = parseCoord(latRaw, -90, 90)
+	if q.hasLat {
+		q.lat, err = parseCoord(params["lat"], -90, 90)
 		if err != nil {
 			return watchQuery{}, "Query parameter 'lat' must be a finite number between -90 and 90"
 		}
 	}
-	if lonRaw != "" {
-		lon, err = parseCoord(lonRaw, -180, 180)
+	if q.hasLon {
+		q.lon, err = parseCoord(params["lon"], -180, 180)
 		if err != nil {
 			return watchQuery{}, "Query parameter 'lon' must be a finite number between -180 and 180"
 		}
 	}
-	if latRaw != "" && lonRaw != "" {
-		q.hasCoords = true
-		q.lat = lat
-		q.lon = lon
-		if wp := params["wp"]; wp != "" {
-			switch strings.ToLower(wp) {
-			case "openweather":
-				q.weatherProvider = "OpenWeather"
-			case "appledarksky", "darksky":
-				q.weatherProvider = "AppleDarkSky"
-			default:
-				q.weatherErr = fmt.Sprintf("Unknown weather provider %q", wp)
-			}
+	if wp := params["wp"]; q.hasCoords() && wp != "" {
+		switch strings.ToLower(wp) {
+		case "openweather":
+			q.weatherProvider = "OpenWeather"
+		case "appledarksky", "darksky":
+			q.weatherProvider = "AppleDarkSky"
+		default:
+			q.weatherErr = fmt.Sprintf("Unknown weather provider %q", wp)
 		}
 	}
 
-	bcRaw := params["bc"]
-	tcRaw := params["tc"]
-	if bcRaw != "" && tcRaw != "" {
-		bc := strings.ToUpper(strings.TrimSpace(bcRaw))
-		tc := strings.ToUpper(strings.TrimSpace(tcRaw))
-		if bc != tc {
-			if !isCurrencyCode(bc) || !isCurrencyCode(tc) {
-				q.exchangeErr = "Invalid currency code"
-			} else {
-				q.hasExchange = true
-				q.baseCurrency = bc
-				q.targetCurrency = tc
-			}
+	bc, tc := strings.ToUpper(q.baseCurrency), strings.ToUpper(q.targetCurrency)
+	validBase, validTarget := isCurrencyCode(bc), isCurrencyCode(tc)
+	if validBase {
+		q.baseCurrency = bc
+	}
+	if validTarget {
+		q.targetCurrency = tc
+	}
+	if params["bc"] != "" && params["tc"] != "" && bc != tc {
+		if validBase && validTarget {
+			q.hasExchange = true
+		} else {
+			q.exchangeErr = "Invalid currency code"
 		}
 	}
 

@@ -286,7 +286,7 @@ func TestParseWatchQueryMetadataAndPreservation(t *testing.T) {
 	if q.appName != "twf" || q.deviceName != "" || q.faceVersion != "2.1" || q.frameworkVersion != "15.0" || q.ciqVersion != "" {
 		t.Errorf("unexpected metadata: %+v", q)
 	}
-	if !q.hasCoords || q.lat != 52.5 || q.lon != 13.4 {
+	if !q.hasCoords() || q.lat != 52.5 || q.lon != 13.4 {
 		t.Errorf("unexpected coords: %+v", q)
 	}
 	if q.weatherProvider != "AppleDarkSky" || q.weatherErr != "" {

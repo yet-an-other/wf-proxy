@@ -373,7 +373,7 @@ func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID 
 		hasExchRes  bool
 	)
 
-	if q.hasCoords {
+	if q.hasCoords() {
 		requestedUpstreams++
 		if h.location != nil {
 			hasLocRes = true
@@ -411,7 +411,7 @@ func (h *Handler) serveYAFace(w http.ResponseWriter, r *http.Request, requestID 
 
 	wg.Wait()
 
-	if q.hasCoords {
+	if q.hasCoords() {
 		if hasLocRes {
 			ev.LocationSource = locRes.Source
 			switch locRes.Source {
@@ -617,19 +617,17 @@ func buildBaseEvent(q watchQuery, requestID string, start time.Time) *events.Wat
 		FrameworkVersion:         events.StringPtr(q.frameworkVersion),
 		CIQVersion:               events.StringPtr(q.ciqVersion),
 		WeatherProviderRequested: events.StringPtr(q.weatherProviderRequested),
-		BaseCurrency:             events.StringPtr(q.baseCurrencyRaw),
-		TargetCurrency:           events.StringPtr(q.targetCurrencyRaw),
+		BaseCurrency:             events.StringPtr(q.baseCurrency),
+		TargetCurrency:           events.StringPtr(q.targetCurrency),
 		LocationSource:           events.SourceSkipped,
 		WeatherSource:            events.SourceSkipped,
 		ExchangeSource:           events.SourceSkipped,
 	}
-	if q.hasCoords {
+	if q.hasLat {
 		ev.Lat = events.Float64Ptr(events.RoundCoord(q.lat))
-		ev.Lon = events.Float64Ptr(events.RoundCoord(q.lon))
 	}
-	if q.baseCurrencyRaw != "" && q.targetCurrencyRaw != "" && q.exchangeErr == "" {
-		ev.BaseCurrency = events.StringPtr(strings.ToUpper(q.baseCurrencyRaw))
-		ev.TargetCurrency = events.StringPtr(strings.ToUpper(q.targetCurrencyRaw))
+	if q.hasLon {
+		ev.Lon = events.Float64Ptr(events.RoundCoord(q.lon))
 	}
 	return ev
 }
