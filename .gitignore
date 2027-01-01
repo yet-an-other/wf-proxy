@@ -36,3 +36,7 @@ go.work.sum
 
 # Local agent settings
 .pi/
+
+# Python cache
+__pycache__/
+*.py[cod]
