@@ -13,8 +13,7 @@ spec:
       services:
         - name: wf-proxy
           port: 8080
-  tls:
-    secretName: wf-proxy-tls
+  tls: {}
 ---
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
@@ -33,5 +32,4 @@ spec:
       services:
         - name: wf-proxy
           port: 8080
-  tls:
-    secretName: wf-proxy-tls
+  tls: {}

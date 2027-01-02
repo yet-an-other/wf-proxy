@@ -6,18 +6,9 @@ resources:
 
 images:
   - name: ghcr.io/yet-an-other/wf-proxy
-    newTag: sha-0c2749d
+    newTag: sha-ccb4775
 
 patches:
-  - target:
-      group: cert-manager.io
-      version: v1
-      kind: Certificate
-      name: wf-proxy-tls
-    patch: |-
-      - op: replace
-        path: /spec/dnsNames/0
-        value: watch.ivan-b.com
   - target:
       group: traefik.io
       version: v1alpha1

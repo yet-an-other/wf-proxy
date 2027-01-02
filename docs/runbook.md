@@ -38,7 +38,7 @@ See [docs/spec.md](./spec.md) for architecture and wire contracts, and [ADR 0005
 
 Run every destructive and end-to-end check on internal staging before touching production DNS:
 
-1. **Deploy staging**: run `./deploy/deploy.sh staging` and confirm both `wf-proxy` replicas reach `Ready` and `cert-manager` marks `watch.bdgn.me` TLS `Ready`.
+1. **Deploy staging**: run `./deploy/deploy.sh staging` and confirm both `wf-proxy` replicas reach `Ready` and the cluster-owned `Certificate/watch-tls` in `kube-system` is `Ready` for `watch.bdgn.me`.
 2. **Startup and health check**: inspect pod startup logs and internal `/health/ready`:
    - Confirm expected `serverVersion` (`sha-<short>` or `v*` semver).
    - Confirm the Apple WeatherKit JWT `exp` `INFO` log line with no `<30d` `WARN` or expired `ERROR`.
@@ -74,7 +74,7 @@ Run every destructive and end-to-end check on internal staging before touching p
    ./observability/sync.sh
    ```
    Running this right before deploying `wf-proxy` lets `wf-proxy-health` probe `https://watch.ivan-b.com/watch-api/health` while it is still unreachable and fire `WfProxyEndpointDown` once after 3 minutes as an intentional end-to-end `ntfy` delivery proof (`[FIRING]`, priority `4`). (Alternatively, deploy first and use Grafana's contact-point Test button.)
-2. **Deploy prod K3s workload**: run `./deploy/deploy.sh prod`. Wait for `cert-manager` Cloudflare DNS-01 to mark `watch.ivan-b.com` `Certificate` `Ready` and both `wf-proxy` replicas `Ready`.
+2. **Deploy prod K3s workload**: run `./deploy/deploy.sh prod`. Confirm the cluster-owned `Certificate/watch-tls` in `kube-system` is `Ready` for `watch.ivan-b.com` and both `wf-proxy` replicas `Ready`.
 3. **Verify prod pod startup**: check internal `/health/ready` (`serverVersion`), WeatherKit JWT `exp` `INFO` log (no `<30d` `WARN` or expired `ERROR`), `deployment_environment_name="prod"` metrics arriving in Grafana Cloud (`wf-proxy Operations` with `$env="prod"`), and `WfProxyEndpointDown` clearing (`[RESOLVED]`, priority `2`).
 4. **Verify `watch.ivan-b.com` directly before switching live traffic**:
    - Health and TLS check:
